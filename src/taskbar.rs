@@ -1,0 +1,476 @@
+#![deny(unsafe_op_in_unsafe_fn)]
+
+use std::cell::Cell;
+
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Shell::{
+    ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA, QUNS_BUSY, QUNS_PRESENTATION_MODE,
+    QUNS_RUNNING_D3D_FULL_SCREEN, SHAppBarMessage, SHQueryUserNotificationState,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CHILDID_SELF, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, FindWindowExW, FindWindowW,
+    GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST,
+    IsWindowVisible, OBJID_WINDOW, PostMessageW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindow, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_APP,
+};
+use windows::core::{PCWSTR, w};
+
+use crate::layout::{
+    LayoutMetrics, PlacementInput, PlacementResult, RectPx, compute_layout_metrics,
+    compute_taskbar_placement,
+};
+
+/// Coalesced internal message sent when `WinEvent` hooks detect a taskbar move/resize or foreground change.
+pub const WM_APP_TASKBAR_EVENT: u32 = WM_APP + 1;
+
+thread_local! {
+    static HOOK_TARGET_HWND: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    static HOOK_SHELL_TRAY: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    static HOOK_TRAY_NOTIFY: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    static HOOK_PENDING: Cell<bool> = const { Cell::new(false) };
+}
+
+struct WinEventGuard(HWINEVENTHOOK);
+
+impl Drop for WinEventGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` was returned by SetWinEventHook and has not been unhooked yet.
+            let _ = unsafe { UnhookWinEvent(self.0) };
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TaskbarSnapshot {
+    pub metrics: LayoutMetrics,
+    pub placement: PlacementResult,
+    pub fullscreen_active: bool,
+}
+
+pub trait TaskbarPlacer {
+    fn on_taskbar_created(&mut self, widget_hwnd: HWND);
+    fn query_state(
+        &mut self,
+        widget_width: i32,
+        prefer_two_lines: bool,
+        offset_dip: i32,
+    ) -> TaskbarSnapshot;
+    fn apply_placement(
+        &mut self,
+        widget_hwnd: HWND,
+        placement: PlacementResult,
+        widget_width: i32,
+        widget_height: i32,
+        force_zorder: bool,
+    );
+}
+
+fn to_rect_px(r: RECT) -> RectPx {
+    RectPx {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    }
+}
+
+fn utf16_eq_ascii(slice: &[u16], ascii: &[u8]) -> bool {
+    slice.len() == ascii.len()
+        && slice
+            .iter()
+            .zip(ascii.iter())
+            .all(|(&w, &b)| w == u16::from(b))
+}
+
+fn is_shell_or_desktop_class(hwnd: HWND) -> bool {
+    let mut buf = [0u16; 64];
+    // SAFETY: Reading class name into stack buffer on UI thread.
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        return false;
+    }
+    let slice = &buf[..len as usize];
+    utf16_eq_ascii(slice, b"Shell_TrayWnd")
+        || utf16_eq_ascii(slice, b"Shell_SecondaryTrayWnd")
+        || utf16_eq_ascii(slice, b"Progman")
+        || utf16_eq_ascii(slice, b"WorkerW")
+        || utf16_eq_ascii(slice, b"Windows.UI.Core.CoreWindow")
+        || utf16_eq_ascii(slice, b"XamlExplorerHostIslandWindow")
+        || utf16_eq_ascii(slice, b"Shell_InputSwitchTopLevelWindow")
+}
+
+fn is_fullscreen_active(widget_hwnd: HWND) -> bool {
+    // SAFETY: Querying Shell notification state for D3D fullscreen / presentation / busy modes.
+    if let Ok(state) = unsafe { SHQueryUserNotificationState() }
+        && (state == QUNS_BUSY
+            || state == QUNS_RUNNING_D3D_FULL_SCREEN
+            || state == QUNS_PRESENTATION_MODE)
+    {
+        return true;
+    }
+
+    // SAFETY: Querying current foreground window handle.
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() || fg == widget_hwnd || is_shell_or_desktop_class(fg) {
+        return false;
+    }
+    // SAFETY: Checking visibility of foreground window.
+    if !unsafe { IsWindowVisible(fg) }.as_bool() {
+        return false;
+    }
+
+    let mut fg_rect = RECT::default();
+    // SAFETY: Valid `fg` HWND and RECT pointer.
+    if unsafe { GetWindowRect(fg, &mut fg_rect) }.is_err() {
+        return false;
+    }
+
+    // SAFETY: Getting nearest monitor handle for `fg`.
+    let mon = unsafe { MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: Valid monitor handle and sized MONITORINFO struct.
+    if !unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool() {
+        return false;
+    }
+
+    fg_rect.left <= mi.rcMonitor.left
+        && fg_rect.top <= mi.rcMonitor.top
+        && fg_rect.right >= mi.rcMonitor.right
+        && fg_rect.bottom >= mi.rcMonitor.bottom
+}
+
+fn is_taskbar_auto_hide() -> bool {
+    let mut abd = APPBARDATA {
+        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: Valid sized APPBARDATA struct passed to SHAppBarMessage(ABM_GETSTATE).
+    let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut abd) };
+    (state & (ABS_AUTOHIDE as usize)) != 0
+}
+
+unsafe extern "system" fn win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    let target = HOOK_TARGET_HWND.get();
+    if target.0.is_null() {
+        return;
+    }
+
+    if event == EVENT_OBJECT_LOCATIONCHANGE {
+        if id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 {
+            return;
+        }
+        let shell_tray = HOOK_SHELL_TRAY.get();
+        let tray_notify = HOOK_TRAY_NOTIFY.get();
+        if hwnd != shell_tray && hwnd != tray_notify {
+            return;
+        }
+    }
+
+    if !HOOK_PENDING.replace(true) {
+        // SAFETY: Posting coalesced event message to our own UI window.
+        let _ = unsafe {
+            PostMessageW(
+                Some(target),
+                WM_APP_TASKBAR_EVENT,
+                WPARAM(event as usize),
+                LPARAM(0),
+            )
+        };
+    }
+}
+
+/// Returns true if the current foreground window is a Windows 11 shell flyout (Start, Search, Quick Settings).
+pub fn is_foreground_shell_flyout() -> bool {
+    // SAFETY: Querying current foreground window handle on UI thread.
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() {
+        return false;
+    }
+    let mut buf = [0u16; 64];
+    // SAFETY: Reading foreground class name into stack buffer.
+    let len = unsafe { GetClassNameW(fg, &mut buf) };
+    if len <= 0 {
+        return false;
+    }
+    let slice = &buf[..len as usize];
+    utf16_eq_ascii(slice, b"Windows.UI.Core.CoreWindow")
+        || utf16_eq_ascii(slice, b"XamlExplorerHostIslandWindow")
+        || utf16_eq_ascii(slice, b"Shell_InputSwitchTopLevelWindow")
+}
+
+pub fn clear_pending_taskbar_event() {
+    HOOK_PENDING.set(false);
+}
+
+pub struct LayeredTaskbarPlacer {
+    widget_hwnd: HWND,
+    shell_tray: HWND,
+    tray_notify: HWND,
+    _fg_hook: Option<WinEventGuard>,
+    loc_hook: Option<WinEventGuard>,
+    last_pos: Option<(i32, i32, i32, i32)>,
+    last_visible: Option<bool>,
+}
+
+impl LayeredTaskbarPlacer {
+    pub fn new(widget_hwnd: HWND) -> Self {
+        HOOK_TARGET_HWND.set(widget_hwnd);
+        HOOK_PENDING.set(false);
+
+        // SAFETY: Installing out-of-context foreground switch hook on UI thread (low frequency).
+        let fg_hook = unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                None,
+                Some(win_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+
+        let mut placer = Self {
+            widget_hwnd,
+            shell_tray: HWND(std::ptr::null_mut()),
+            tray_notify: HWND(std::ptr::null_mut()),
+            _fg_hook: (!fg_hook.is_invalid()).then_some(WinEventGuard(fg_hook)),
+            loc_hook: None,
+            last_pos: None,
+            last_visible: None,
+        };
+        placer.rebind_taskbar_hooks();
+        placer
+    }
+
+    fn rebind_taskbar_hooks(&mut self) {
+        // Drop previous taskbar-scoped location hook before installing a new one.
+        self.loc_hook = None;
+
+        // SAFETY: Finding primary Windows taskbar window.
+        let shell_tray = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }
+            .unwrap_or(HWND(std::ptr::null_mut()));
+        let tray_notify = if shell_tray.0.is_null() {
+            HWND(std::ptr::null_mut())
+        } else {
+            // SAFETY: Finding notification area inside Shell_TrayWnd.
+            unsafe { FindWindowExW(Some(shell_tray), None, w!("TrayNotifyWnd"), PCWSTR::null()) }
+                .unwrap_or(HWND(std::ptr::null_mut()))
+        };
+
+        self.shell_tray = shell_tray;
+        self.tray_notify = tray_notify;
+        HOOK_SHELL_TRAY.set(shell_tray);
+        HOOK_TRAY_NOTIFY.set(tray_notify);
+
+        if !shell_tray.0.is_null() {
+            let mut pid: u32 = 0;
+            // SAFETY: Querying Shell_TrayWnd owning thread and PID so location hook receives 0 events from other apps.
+            let tid = unsafe { GetWindowThreadProcessId(shell_tray, Some(&mut pid)) };
+            if pid != 0 && tid != 0 {
+                // SAFETY: Installing thread-scoped EVENT_OBJECT_LOCATIONCHANGE hook on Shell_TrayWnd's thread.
+                let hook = unsafe {
+                    SetWinEventHook(
+                        EVENT_OBJECT_LOCATIONCHANGE,
+                        EVENT_OBJECT_LOCATIONCHANGE,
+                        None,
+                        Some(win_event_proc),
+                        pid,
+                        tid,
+                        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                    )
+                };
+                if !hook.is_invalid() {
+                    self.loc_hook = Some(WinEventGuard(hook));
+                }
+            }
+        }
+    }
+
+    fn refresh_handles_if_needed(&mut self) {
+        // SAFETY: Checking if cached Shell_TrayWnd is still valid/found.
+        let current = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }
+            .unwrap_or(HWND(std::ptr::null_mut()));
+        if current != self.shell_tray {
+            self.rebind_taskbar_hooks();
+        }
+    }
+}
+
+impl Drop for LayeredTaskbarPlacer {
+    fn drop(&mut self) {
+        HOOK_TARGET_HWND.set(HWND(std::ptr::null_mut()));
+        HOOK_SHELL_TRAY.set(HWND(std::ptr::null_mut()));
+        HOOK_TRAY_NOTIFY.set(HWND(std::ptr::null_mut()));
+        HOOK_PENDING.set(false);
+    }
+}
+
+impl TaskbarPlacer for LayeredTaskbarPlacer {
+    fn on_taskbar_created(&mut self, widget_hwnd: HWND) {
+        self.widget_hwnd = widget_hwnd;
+        HOOK_TARGET_HWND.set(widget_hwnd);
+        self.last_pos = None;
+        self.last_visible = None;
+        self.rebind_taskbar_hooks();
+    }
+
+    fn query_state(
+        &mut self,
+        widget_width: i32,
+        prefer_two_lines: bool,
+        offset_dip: i32,
+    ) -> TaskbarSnapshot {
+        self.refresh_handles_if_needed();
+
+        let fullscreen_active = is_fullscreen_active(self.widget_hwnd);
+        if self.shell_tray.0.is_null() {
+            let metrics = compute_layout_metrics(48, 96, prefer_two_lines);
+            return TaskbarSnapshot {
+                metrics,
+                placement: PlacementResult {
+                    x: 0,
+                    y: 0,
+                    visible: false,
+                },
+                fullscreen_active,
+            };
+        }
+
+        let mut tb_rect = RECT::default();
+        // SAFETY: Valid `self.shell_tray` HWND and RECT pointer.
+        if unsafe { GetWindowRect(self.shell_tray, &mut tb_rect) }.is_err() {
+            let metrics = compute_layout_metrics(48, 96, prefer_two_lines);
+            return TaskbarSnapshot {
+                metrics,
+                placement: PlacementResult {
+                    x: 0,
+                    y: 0,
+                    visible: false,
+                },
+                fullscreen_active,
+            };
+        }
+
+        // SAFETY: `self.shell_tray` is a valid taskbar HWND.
+        let dpi = unsafe { GetDpiForWindow(self.shell_tray) }.max(96);
+        let taskbar_h = (tb_rect.bottom - tb_rect.top).max(20);
+        let metrics = compute_layout_metrics(taskbar_h, dpi, prefer_two_lines);
+
+        let tray_rect = if self.tray_notify.0.is_null() {
+            None
+        } else {
+            let mut r = RECT::default();
+            // SAFETY: Valid `self.tray_notify` HWND and RECT pointer.
+            unsafe { GetWindowRect(self.tray_notify, &mut r) }
+                .ok()
+                .map(|()| to_rect_px(r))
+        };
+
+        // SAFETY: Querying monitor bounds of the taskbar's monitor.
+        let mon = unsafe { MonitorFromWindow(self.shell_tray, MONITOR_DEFAULTTONEAREST) };
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: Valid monitor handle and properly sized MONITORINFO struct.
+        let mon_rect = if unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool() {
+            to_rect_px(mi.rcMonitor)
+        } else {
+            to_rect_px(tb_rect)
+        };
+
+        let auto_hide = is_taskbar_auto_hide();
+        let placement = compute_taskbar_placement(PlacementInput {
+            taskbar: to_rect_px(tb_rect),
+            tray: tray_rect,
+            monitor: mon_rect,
+            dpi,
+            widget_width,
+            widget_height: metrics.widget_height_px,
+            offset_dip,
+            auto_hide,
+            fullscreen_active,
+        });
+
+        TaskbarSnapshot {
+            metrics,
+            placement,
+            fullscreen_active,
+        }
+    }
+
+    fn apply_placement(
+        &mut self,
+        widget_hwnd: HWND,
+        placement: PlacementResult,
+        widget_width: i32,
+        widget_height: i32,
+        force_zorder: bool,
+    ) {
+        if !placement.visible {
+            if self.last_visible != Some(false) {
+                // SAFETY: Hiding our own widget window when fullscreen or auto-hidden.
+                let _ = unsafe { ShowWindow(widget_hwnd, SW_HIDE) };
+                self.last_visible = Some(false);
+            }
+            return;
+        }
+
+        if self.last_visible != Some(true) {
+            // SAFETY: Showing our own layered widget without activating it.
+            let _ = unsafe { ShowWindow(widget_hwnd, SW_SHOWNOACTIVATE) };
+            self.last_visible = Some(true);
+        }
+
+        let target_rect = (placement.x, placement.y, widget_width, widget_height);
+        let rect_changed = self.last_pos != Some(target_rect);
+
+        if rect_changed {
+            // SAFETY: Moving/sizing and setting topmost z-order without activating.
+            let _ = unsafe {
+                SetWindowPos(
+                    widget_hwnd,
+                    Some(HWND_TOPMOST),
+                    placement.x,
+                    placement.y,
+                    widget_width,
+                    widget_height,
+                    SWP_NOACTIVATE,
+                )
+            };
+            self.last_pos = Some(target_rect);
+        } else if force_zorder {
+            // SAFETY: Re-asserting HWND_TOPMOST z-order without moving or activating.
+            let _ = unsafe {
+                SetWindowPos(
+                    widget_hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                )
+            };
+        }
+    }
+}
