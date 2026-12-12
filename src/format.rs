@@ -41,7 +41,7 @@ impl<const N: usize> StackStr<N> {
         }
     }
 
-    #[cfg_attr(not(test), expect(dead_code))]
+    #[allow(dead_code)]
     pub fn write_utf16(self, out: &mut [u16]) -> usize {
         let mut i = 0;
         for ch in self.as_str().encode_utf16() {

@@ -24,8 +24,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE,
     PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetTimer, SetWindowLongPtrW,
     TranslateMessage, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN,
-    WM_NCDESTROY, WM_NOTIFY, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
-    WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WM_LBUTTONUP, WM_NCDESTROY, WM_NOTIFY, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 use windows::core::{PCWSTR, w};
@@ -33,13 +33,17 @@ use windows::core::{PCWSTR, w};
 use crate::autostart;
 use crate::config::{AppConfig, ConfigAdapter};
 use crate::error::{AppError, Result};
+use crate::flyout::FlyoutWindow;
 use crate::format::{StackStr, UnitMode, format_arrow_speed};
+use crate::history::ResourceHistory;
 use crate::layout::LayoutMetrics;
 use crate::menu::{MenuAction, TooltipWindow, show_context_menu};
 use crate::power::{PowerWatcher, SAMPLE_TIMER_ID, parse_display_off_setting};
 use crate::rate::{InterfaceSample, RateTracker};
 use crate::render::{Renderer, TaskbarTheme, present_dib, read_taskbar_theme};
+use crate::resources::{CpuTracker, DiskTracker, ResourceSnapshot};
 use crate::sampler::{AdapterSampler, AdapterSelection, WM_APP_NET_CHANGE};
+use crate::sys_sampler::SystemSampler;
 use crate::taskbar::{
     LayeredTaskbarPlacer, TaskbarPlacer, WM_APP_TASKBAR_EVENT, clear_pending_taskbar_event,
     is_foreground_shell_flyout,
@@ -62,10 +66,12 @@ pub fn selection_from_config(adapter: &ConfigAdapter) -> AdapterSelection {
 
 pub struct MeterCore {
     tracker: RateTracker,
+    cpu_tracker: CpuTracker,
+    disk_tracker: DiskTracker,
     samples_buf: Vec<InterfaceSample>,
+    history: ResourceHistory,
     unit: UnitMode,
-    last_up_bps: f64,
-    last_down_bps: f64,
+    snapshot: ResourceSnapshot,
     last_up: StackStr<32>,
     last_down: StackStr<32>,
 }
@@ -74,10 +80,12 @@ impl MeterCore {
     pub fn new(unit: UnitMode, smoothing: f64) -> Self {
         Self {
             tracker: RateTracker::new(smoothing),
+            cpu_tracker: CpuTracker::new(),
+            disk_tracker: DiskTracker::new(),
             samples_buf: Vec::with_capacity(16),
+            history: ResourceHistory::new(),
             unit,
-            last_up_bps: 0.0,
-            last_down_bps: 0.0,
+            snapshot: ResourceSnapshot::default(),
             last_up: format_arrow_speed("↑", 0.0, unit),
             last_down: format_arrow_speed("↓", 0.0, unit),
         }
@@ -85,8 +93,8 @@ impl MeterCore {
 
     pub fn set_unit(&mut self, unit: UnitMode) {
         self.unit = unit;
-        self.last_up = format_arrow_speed("↑", self.last_up_bps, unit);
-        self.last_down = format_arrow_speed("↓", self.last_down_bps, unit);
+        self.last_up = format_arrow_speed("↑", self.snapshot.net_up_bps, unit);
+        self.last_down = format_arrow_speed("↓", self.snapshot.net_down_bps, unit);
     }
 
     pub fn set_smoothing(&mut self, smoothing: f64) {
@@ -95,42 +103,85 @@ impl MeterCore {
 
     pub fn reset_baselines(&mut self) {
         self.tracker.reset_baselines();
-        self.last_up_bps = 0.0;
-        self.last_down_bps = 0.0;
+        self.cpu_tracker.reset();
+        self.disk_tracker.reset();
+        self.snapshot.net_up_bps = 0.0;
+        self.snapshot.net_down_bps = 0.0;
     }
 
+    #[allow(dead_code)]
     pub fn up_str(&self) -> &str {
         self.last_up.as_str()
     }
 
+    #[allow(dead_code)]
     pub fn down_str(&self) -> &str {
         self.last_down.as_str()
     }
 
-    pub const fn total_in_bytes(&self) -> u64 {
-        self.tracker.total_in_bytes()
+    pub const fn snapshot(&self) -> &ResourceSnapshot {
+        &self.snapshot
     }
 
-    pub const fn total_out_bytes(&self) -> u64 {
-        self.tracker.total_out_bytes()
+    pub const fn history(&self) -> &ResourceHistory {
+        &self.history
     }
 
-    /// Samples current interfaces, updates rates, and formats strings into stack buffers.
-    /// Returns `true` only if the displayed text changed (for change-only redraw).
-    pub fn tick<S: AdapterSampler>(&mut self, sampler: &mut S, elapsed: Duration) -> Result<bool> {
+    /// Samples network + CPU + RAM + Disk into zero-allocation buffers and updates history.
+    /// Returns `true` if any visible metric changed.
+    pub fn tick<S: AdapterSampler, Y: SystemSampler>(
+        &mut self,
+        sampler: &mut S,
+        sys_sampler: &mut Y,
+        elapsed: Duration,
+    ) -> Result<bool> {
         sampler.sample(&mut self.samples_buf)?;
-        let snap = self.tracker.update(&self.samples_buf, elapsed);
-        self.last_up_bps = snap.up_bps;
-        self.last_down_bps = snap.down_bps;
-        let up = format_arrow_speed("↑", snap.up_bps, self.unit);
-        let down = format_arrow_speed("↓", snap.down_bps, self.unit);
+        let net = self.tracker.update(&self.samples_buf, elapsed);
+        let cpu = self.cpu_tracker.update(sys_sampler.sample_cpu());
+        let mem = sys_sampler.sample_memory();
+        let disk = self
+            .disk_tracker
+            .update(sys_sampler.sample_disk(), elapsed.as_secs_f64());
 
-        let changed = up != self.last_up || down != self.last_down;
-        if changed {
+        let prev_cpu_i = self.snapshot.cpu_pct.round() as i32;
+        let prev_mem_i = self.snapshot.memory.used_pct.round() as i32;
+        let prev_dsk_i = self.snapshot.disk.activity_pct.round() as i32;
+
+        self.snapshot = ResourceSnapshot {
+            cpu_pct: cpu.total_pct,
+            cpu_user_pct: cpu.user_pct,
+            cpu_system_pct: cpu.system_pct,
+            memory: mem,
+            disk,
+            net_up_bps: net.up_bps,
+            net_down_bps: net.down_bps,
+            net_total_in_bytes: net.total_in_bytes,
+            net_total_out_bytes: net.total_out_bytes,
+        };
+
+        self.history.push_sample(
+            cpu.total_pct,
+            cpu.user_pct,
+            cpu.system_pct,
+            mem.used_pct,
+            disk.activity_pct,
+            net.down_bps,
+            net.up_bps,
+        );
+
+        let up = format_arrow_speed("↑", net.up_bps, self.unit);
+        let down = format_arrow_speed("↓", net.down_bps, self.unit);
+
+        let text_changed = up != self.last_up || down != self.last_down;
+        if text_changed {
             self.last_up = up;
             self.last_down = down;
         }
-        Ok(changed)
+        let metrics_changed = (cpu.total_pct.round() as i32) != prev_cpu_i
+            || (mem.used_pct.round() as i32) != prev_mem_i
+            || (disk.activity_pct.round() as i32) != prev_dsk_i;
+
+        Ok(text_changed || metrics_changed)
     }
 }
 
@@ -246,14 +297,16 @@ impl StatsTracker {
     }
 }
 
-struct WindowState<S: AdapterSampler> {
+struct WindowState<S: AdapterSampler, Y: SystemSampler> {
     renderer: Box<dyn Renderer>,
     placer: Box<dyn TaskbarPlacer>,
     sampler: S,
+    sys_sampler: Y,
     core: MeterCore,
     power: PowerWatcher,
     stats: StatsTracker,
     tooltip: Option<TooltipWindow>,
+    flyout: Option<FlyoutWindow>,
     cfg: AppConfig,
     config_path: Option<PathBuf>,
     theme: TaskbarTheme,
@@ -264,14 +317,16 @@ struct WindowState<S: AdapterSampler> {
     last_tick: Instant,
 }
 
-impl<S: AdapterSampler> WindowState<S> {
+impl<S: AdapterSampler, Y: SystemSampler> WindowState<S, Y> {
     fn redraw_only(&mut self, hwnd: HWND, pos: POINT) -> Result<()> {
         let surface = self.renderer.render(
-            self.core.up_str(),
-            self.core.down_str(),
             self.metrics,
             self.theme,
+            self.cfg.style,
+            self.cfg.display_mode,
             self.cfg.units,
+            self.core.snapshot(),
+            self.core.history(),
         )?;
         present_dib(hwnd, pos, surface)
     }
@@ -293,7 +348,9 @@ impl<S: AdapterSampler> WindowState<S> {
         }
 
         let metrics_changed = snap.metrics != self.metrics;
-        let (measured_w, measured_h) = self.renderer.measure_size(snap.metrics, self.cfg.units)?;
+        let (measured_w, measured_h) =
+            self.renderer
+                .measure_size(snap.metrics, self.cfg.style, self.cfg.display_mode)?;
         let size_changed = measured_w != self.widget_width || measured_h != self.widget_height;
         if metrics_changed || size_changed {
             self.metrics = snap.metrics;
@@ -305,6 +362,9 @@ impl<S: AdapterSampler> WindowState<S> {
         }
 
         if !snap.placement.visible {
+            if let Some(ref mut flyout) = self.flyout {
+                flyout.hide();
+            }
             self.placer.apply_placement(
                 hwnd,
                 snap.placement,
@@ -323,11 +383,13 @@ impl<S: AdapterSampler> WindowState<S> {
 
         if force_render || metrics_changed || size_changed || pos_changed {
             let surface = self.renderer.render(
-                self.core.up_str(),
-                self.core.down_str(),
                 self.metrics,
                 self.theme,
+                self.cfg.style,
+                self.cfg.display_mode,
                 self.cfg.units,
+                self.core.snapshot(),
+                self.core.history(),
             )?;
             present_dib(hwnd, target_pt, surface)?;
             self.last_presented_pos = Some(target_pt);
@@ -340,6 +402,17 @@ impl<S: AdapterSampler> WindowState<S> {
             self.widget_height,
             force_zorder,
         );
+
+        if let Some(ref mut flyout) = self.flyout {
+            let _ = flyout.refresh_if_visible(
+                self.metrics.dpi,
+                self.theme,
+                self.cfg.style,
+                self.cfg.units,
+                self.core.snapshot(),
+                self.core.history(),
+            );
+        }
         Ok(())
     }
 
@@ -352,8 +425,10 @@ impl<S: AdapterSampler> WindowState<S> {
     fn apply_config(&mut self, hwnd: HWND, new_cfg: AppConfig) {
         let adapter_changed = new_cfg.adapter != self.cfg.adapter;
         let units_changed = new_cfg.units != self.cfg.units;
-        let layout_changed =
-            new_cfg.two_lines != self.cfg.two_lines || new_cfg.offset_dip != self.cfg.offset_dip;
+        let layout_changed = new_cfg.two_lines != self.cfg.two_lines
+            || new_cfg.offset_dip != self.cfg.offset_dip
+            || new_cfg.style != self.cfg.style
+            || new_cfg.display_mode != self.cfg.display_mode;
 
         self.cfg = new_cfg;
         self.core.set_smoothing(self.cfg.smoothing);
@@ -374,6 +449,20 @@ impl<S: AdapterSampler> WindowState<S> {
         let _ = self.sync_and_render(hwnd, true, true);
     }
 
+    fn toggle_flyout(&mut self, hwnd: HWND) {
+        if let Some(ref mut flyout) = self.flyout {
+            let _ = flyout.toggle(
+                hwnd,
+                self.metrics.dpi,
+                self.theme,
+                self.cfg.style,
+                self.cfg.units,
+                self.core.snapshot(),
+                self.core.history(),
+            );
+        }
+    }
+
     fn handle_context_menu(&mut self, hwnd: HWND) {
         let adapters = self.sampler.list_all_adapters().unwrap_or_default();
         let autostart_on = autostart::is_enabled();
@@ -382,6 +471,21 @@ impl<S: AdapterSampler> WindowState<S> {
         };
 
         match action {
+            MenuAction::ToggleFlyout => {
+                self.toggle_flyout(hwnd);
+            }
+            MenuAction::SetStyle(style) => {
+                let mut next = self.cfg.clone();
+                next.style = style;
+                self.apply_config(hwnd, next);
+                self.save_config();
+            }
+            MenuAction::SetDisplayMode(mode) => {
+                let mut next = self.cfg.clone();
+                next.display_mode = mode;
+                self.apply_config(hwnd, next);
+                self.save_config();
+            }
             MenuAction::SetUnits(unit) => {
                 let mut next = self.cfg.clone();
                 next.units = unit;
@@ -427,19 +531,34 @@ impl<S: AdapterSampler> WindowState<S> {
         let elapsed = now.duration_since(self.last_tick);
         self.last_tick = now;
 
-        if let Ok(changed) = self.core.tick(&mut self.sampler, elapsed)
-            && changed
-        {
+        let changed = self
+            .core
+            .tick(&mut self.sampler, &mut self.sys_sampler, elapsed)
+            .unwrap_or(false);
+        let animated_style = self.cfg.style != crate::theme::StyleTheme::Classic;
+
+        if changed || animated_style {
             if let Some(pos) = self.last_presented_pos {
                 let _ = self.redraw_only(hwnd, pos);
             } else {
                 let _ = self.sync_and_render(hwnd, true, false);
             }
         }
+
+        if let Some(ref mut flyout) = self.flyout {
+            let _ = flyout.refresh_if_visible(
+                self.metrics.dpi,
+                self.theme,
+                self.cfg.style,
+                self.cfg.units,
+                self.core.snapshot(),
+                self.core.history(),
+            );
+        }
     }
 }
 
-unsafe extern "system" fn wndproc<S: AdapterSampler>(
+unsafe extern "system" fn wndproc<S: AdapterSampler, Y: SystemSampler>(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
@@ -448,7 +567,7 @@ unsafe extern "system" fn wndproc<S: AdapterSampler>(
     let created_msg = TASKBAR_CREATED_MSG.get();
     if created_msg != 0 && msg == created_msg {
         // SAFETY: Reading WindowState pointer stored via SetWindowLongPtrW on the UI thread.
-        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState<S>;
+        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState<S, Y>;
         if !ptr.is_null() {
             // SAFETY: `ptr` stays valid on the UI thread until WM_NCDESTROY.
             let state = unsafe { &mut *ptr };
@@ -462,7 +581,7 @@ unsafe extern "system" fn wndproc<S: AdapterSampler>(
     match msg {
         WM_TIMER => {
             // SAFETY: Reading WindowState pointer stored via SetWindowLongPtrW on the UI thread.
-            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState<S>;
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState<S, Y>;
             if !ptr.is_null() {
                 // SAFETY: `ptr` stays valid on the UI thread until WM_NCDESTROY.
                 let state = unsafe { &mut *ptr };
@@ -482,9 +601,9 @@ unsafe extern "system" fn wndproc<S: AdapterSampler>(
                 if hdr.code == TTN_GETDISPINFOW {
                     // SAFETY: Reading WindowState pointer on UI thread.
                     let ptr =
-                        unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState<S>;
+                        unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState<S, Y>;
                     if !ptr.is_null() {
-                        // SAFETY: `ptr` stays valid until WM_NCDESTROY; `lparam` points to NMTTDISPINFOW for TTN_GETDISPINFOW.
+                        // SAFETY: `ptr` stays valid until WM_NCDESTROY.
                         let state = unsafe { &mut *ptr };
                         if let Some(ref mut tt) = state.tooltip {
                             // SAFETY: `lparam` is NMTTDISPINFOW when `hdr.code == TTN_GETDISPINFOW`.
@@ -492,8 +611,8 @@ unsafe extern "system" fn wndproc<S: AdapterSampler>(
                             tt.populate_dispinfo(
                                 disp,
                                 state.sampler.selected_adapters(),
-                                state.core.total_out_bytes(),
-                                state.core.total_in_bytes(),
+                                state.core.snapshot(),
+                                state.cfg.style,
                             );
                         }
                     }
@@ -505,7 +624,7 @@ unsafe extern "system" fn wndproc<S: AdapterSampler>(
         }
         WM_APP_NET_CHANGE => {
             // SAFETY: Reading WindowState pointer stored via SetWindowLongPtrW on the UI thread.
-            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState<S>;
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState<S, Y>;
             if !ptr.is_null() {
                 // SAFETY: `ptr` stays valid on the UI thread until WM_NCDESTROY.
                 let state = unsafe { &mut *ptr };
@@ -518,7 +637,7 @@ unsafe extern "system" fn wndproc<S: AdapterSampler>(
         WM_APP_TASKBAR_EVENT => {
             clear_pending_taskbar_event();
             // SAFETY: Reading WindowState pointer stored via SetWindowLongPtrW on the UI thread.
-            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState<S>;
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState<S, Y>;
             if !ptr.is_null() {
                 // SAFETY: `ptr` stays valid on the UI thread until WM_NCDESTROY.
                 let state = unsafe { &mut *ptr };
@@ -529,7 +648,7 @@ unsafe extern "system" fn wndproc<S: AdapterSampler>(
         }
         WM_WTSSESSION_CHANGE => {
             // SAFETY: Reading WindowState pointer stored via SetWindowLongPtrW on the UI thread.
-            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState<S>;
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState<S, Y>;
             if !ptr.is_null() {
                 // SAFETY: `ptr` stays valid on the UI thread until WM_NCDESTROY.
                 let state = unsafe { &mut *ptr };
@@ -546,7 +665,7 @@ unsafe extern "system" fn wndproc<S: AdapterSampler>(
         }
         WM_POWERBROADCAST => {
             // SAFETY: Reading WindowState pointer stored via SetWindowLongPtrW on the UI thread.
-            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState<S>;
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState<S, Y>;
             if !ptr.is_null() {
                 // SAFETY: `ptr` stays valid on the UI thread until WM_NCDESTROY.
                 let state = unsafe { &mut *ptr };
@@ -575,7 +694,7 @@ unsafe extern "system" fn wndproc<S: AdapterSampler>(
         }
         WM_SETTINGCHANGE => {
             // SAFETY: Reading WindowState pointer stored via SetWindowLongPtrW on the UI thread.
-            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState<S>;
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState<S, Y>;
             if !ptr.is_null() {
                 // SAFETY: `ptr` stays valid on the UI thread until WM_NCDESTROY.
                 let state = unsafe { &mut *ptr };
@@ -590,7 +709,7 @@ unsafe extern "system" fn wndproc<S: AdapterSampler>(
         }
         WM_DPICHANGED | WM_DISPLAYCHANGE => {
             // SAFETY: Reading WindowState pointer stored via SetWindowLongPtrW on the UI thread.
-            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState<S>;
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState<S, Y>;
             if !ptr.is_null() {
                 // SAFETY: `ptr` stays valid on the UI thread until WM_NCDESTROY.
                 let state = unsafe { &mut *ptr };
@@ -599,9 +718,19 @@ unsafe extern "system" fn wndproc<S: AdapterSampler>(
             }
             LRESULT(0)
         }
+        WM_LBUTTONUP => {
+            // SAFETY: Reading WindowState pointer on UI thread to toggle Resource Monitor flyout.
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState<S, Y>;
+            if !ptr.is_null() {
+                // SAFETY: `ptr` stays valid until WM_NCDESTROY.
+                let state = unsafe { &mut *ptr };
+                state.toggle_flyout(hwnd);
+            }
+            LRESULT(0)
+        }
         WM_RBUTTONUP => {
             // SAFETY: Reading WindowState pointer on UI thread to open popup menu.
-            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState<S>;
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState<S, Y>;
             if !ptr.is_null() {
                 // SAFETY: `ptr` stays valid until WM_NCDESTROY.
                 let state = unsafe { &mut *ptr };
@@ -623,7 +752,7 @@ unsafe extern "system" fn wndproc<S: AdapterSampler>(
         }
         WM_DESTROY => {
             // SAFETY: Reading WindowState pointer to stop timers before quitting message loop.
-            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState<S>;
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState<S, Y>;
             if !ptr.is_null() {
                 // SAFETY: `ptr` stays valid until WM_NCDESTROY.
                 let state = unsafe { &mut *ptr };
@@ -639,7 +768,8 @@ unsafe extern "system" fn wndproc<S: AdapterSampler>(
         }
         WM_NCDESTROY => {
             // SAFETY: Clearing and reclaiming Box<WindowState> before window destruction completes.
-            let ptr = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *mut WindowState<S>;
+            let ptr =
+                unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *mut WindowState<S, Y>;
             if !ptr.is_null() {
                 // SAFETY: `ptr` was created by Box::into_raw and is freed once here.
                 drop(unsafe { Box::from_raw(ptr) });
@@ -654,9 +784,11 @@ unsafe extern "system" fn wndproc<S: AdapterSampler>(
     }
 }
 
-pub fn create_and_start_live_window<S: AdapterSampler + 'static>(
+#[allow(clippy::too_many_arguments)]
+pub fn create_and_start_live_window<S: AdapterSampler + 'static, Y: SystemSampler + 'static>(
     mut renderer: Box<dyn Renderer>,
-    sampler: S,
+    mut sampler: S,
+    mut sys_sampler: Y,
     cfg: AppConfig,
     config_path: Option<PathBuf>,
     start_wall: Instant,
@@ -686,7 +818,7 @@ pub fn create_and_start_live_window<S: AdapterSampler + 'static>(
     let class_name = w!("NetSpeedBarWindow");
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        lpfnWndProc: Some(wndproc::<S>),
+        lpfnWndProc: Some(wndproc::<S, Y>),
         hInstance: module.into(),
         hIcon: app_icon,
         hIconSm: app_icon,
@@ -720,28 +852,31 @@ pub fn create_and_start_live_window<S: AdapterSampler + 'static>(
     .map_err(|e| AppError::Win32("CreateWindowExW", e.code().0 as u32))?;
 
     let mut placer = Box::new(LayeredTaskbarPlacer::new(hwnd));
-    let initial = placer.query_state(80, cfg.two_lines, cfg.offset_dip);
-    let (widget_width, widget_height) = renderer.measure_size(initial.metrics, cfg.units)?;
+    let initial = placer.query_state(200, cfg.two_lines, cfg.offset_dip);
+    let (widget_width, widget_height) =
+        renderer.measure_size(initial.metrics, cfg.style, cfg.display_mode)?;
     let theme = read_taskbar_theme();
 
     let mut core = MeterCore::new(cfg.units, cfg.smoothing);
-    let mut sampler = sampler;
     sampler.set_notify_hwnd(hwnd);
-    // Establish baseline immediately on startup so tick 1 shows real rate.
-    let _ = core.tick(&mut sampler, Duration::from_secs(0));
+    // Establish baseline immediately on startup so tick 1 shows real rate & CPU %.
+    let _ = core.tick(&mut sampler, &mut sys_sampler, Duration::from_secs(0));
 
     let power = PowerWatcher::new(hwnd);
     let stats = StatsTracker::new(start_wall, stats_cfg);
     let tooltip = TooltipWindow::new(hwnd);
+    let flyout = FlyoutWindow::new(hwnd).ok();
 
     let mut state = Box::new(WindowState {
         renderer,
         placer,
         sampler,
+        sys_sampler,
         core,
         power,
         stats,
         tooltip,
+        flyout,
         cfg,
         config_path,
         theme,

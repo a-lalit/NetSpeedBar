@@ -96,10 +96,12 @@ impl RateTracker {
         };
     }
 
+    #[allow(dead_code)]
     pub const fn total_in_bytes(&self) -> u64 {
         self.total_in_bytes
     }
 
+    #[allow(dead_code)]
     pub const fn total_out_bytes(&self) -> u64 {
         self.total_out_bytes
     }

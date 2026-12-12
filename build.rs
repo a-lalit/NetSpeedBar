@@ -63,6 +63,11 @@ fn main() {
     println!("cargo:rerun-if-changed=app.manifest");
     println!("cargo:rerun-if-changed=assets/netspeedbar.ico");
 
+    // Only emit MSVC manifest & .res linker flags when targeting Windows (ARM64 or x86_64).
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+
     let manifest_path = PathBuf::from("app.manifest")
         .canonicalize()
         .expect("app.manifest must exist");

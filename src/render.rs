@@ -25,8 +25,8 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
     BLENDFUNCTION, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-    DEFAULT_CHARSET, DIB_RGB_COLORS, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC,
-    DeleteObject, DrawTextW, GetTextExtentPoint32W, HBITMAP, HDC, HFONT, HGDIOBJ,
+    DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
+    DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, HBITMAP, HDC, HFONT, HGDIOBJ,
     OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
@@ -36,18 +36,13 @@ use windows::Win32::System::Registry::{
 use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
 use windows::core::{PCWSTR, w};
 
+use crate::draw::{TextAlign, TextCmdList, TextDrawCmd, render_taskbar_strip, taskbar_widget_size};
 use crate::error::{AppError, Result};
 use crate::format::UnitMode;
+use crate::history::ResourceHistory;
 use crate::layout::{LayoutMetrics, LayoutMode};
-
-const fn widest_sample_str(mode: LayoutMode, units: UnitMode) -> &'static str {
-    match (mode, units) {
-        (LayoutMode::TwoLine, UnitMode::Bytes) => "↑ 999.9 MB/s",
-        (LayoutMode::TwoLine, UnitMode::Bits) => "↑ 999.9 Mbps",
-        (LayoutMode::SingleLine, UnitMode::Bytes) => "↑ 999.9 MB/s  ↓ 999.9 MB/s",
-        (LayoutMode::SingleLine, UnitMode::Bits) => "↑ 999.9 Mbps  ↓ 999.9 Mbps",
-    }
-}
+use crate::resources::{DisplayMode, ResourceSnapshot};
+use crate::theme::{Rgba, StyleTheme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskbarTheme {
@@ -58,7 +53,6 @@ pub enum TaskbarTheme {
 impl TaskbarTheme {
     pub fn text_rgb(self) -> (u8, u8, u8) {
         match self {
-            // Match Windows 11 taskbar text colors on dark vs light taskbars.
             Self::Dark => (0xFF, 0xFF, 0xFF),
             Self::Light => (0x19, 0x19, 0x19),
         }
@@ -69,6 +63,10 @@ impl TaskbarTheme {
             Self::Dark => (0x20, 0x20, 0x20),
             Self::Light => (0xEE, 0xEE, 0xEE),
         }
+    }
+
+    pub const fn is_light(self) -> bool {
+        matches!(self, Self::Light)
     }
 }
 
@@ -225,14 +223,22 @@ impl Drop for DibSurface {
 
 pub trait Renderer {
     fn name(&self) -> &'static str;
-    fn measure_size(&mut self, metrics: LayoutMetrics, units: UnitMode) -> Result<(i32, i32)>;
+    fn measure_size(
+        &mut self,
+        metrics: LayoutMetrics,
+        style: StyleTheme,
+        display_mode: DisplayMode,
+    ) -> Result<(i32, i32)>;
+    #[allow(clippy::too_many_arguments)]
     fn render(
         &mut self,
-        up: &str,
-        down: &str,
         metrics: LayoutMetrics,
         theme: TaskbarTheme,
+        style: StyleTheme,
+        display_mode: DisplayMode,
         units: UnitMode,
+        snap: &ResourceSnapshot,
+        history: &ResourceHistory,
     ) -> Result<&DibSurface>;
 }
 
@@ -280,25 +286,357 @@ fn encode_utf16_into(s: &str, buf: &mut [u16]) -> usize {
     i
 }
 
-fn format_single_line_utf16(up: &str, down: &str, buf: &mut [u16]) -> usize {
-    let mut i = 0;
-    for part in [up, "  ", down] {
-        for ch in part.encode_utf16() {
-            if i + 1 >= buf.len() {
-                break;
-            }
-            buf[i] = ch;
-            i += 1;
+// ============================================================================
+// Reusable GDI crisp alpha-composited text overlay for styled DIB surfaces
+// ============================================================================
+
+struct FontCacheEntry {
+    size_px: i32,
+    bold: bool,
+    mono: bool,
+    font: HFONT,
+}
+
+impl Drop for FontCacheEntry {
+    fn drop(&mut self) {
+        if !self.font.is_invalid() {
+            // SAFETY: `self.font` was created via CreateFontW and is owned by FontCacheEntry.
+            let _ = unsafe { DeleteObject(HGDIOBJ(self.font.0)) };
         }
     }
-    if !buf.is_empty() {
-        buf[i] = 0;
+}
+
+/// Caches GDI fonts + a scratch coverage DIB to composite crisp colored text onto any `DibSurface`
+/// without heap allocations per tick.
+pub struct GdiTextOverlay {
+    fonts: Vec<FontCacheEntry>,
+    mask: Option<DibSurface>,
+    wide_buf: [u16; 96],
+}
+
+impl Default for GdiTextOverlay {
+    fn default() -> Self {
+        Self::new()
     }
-    i
+}
+
+impl GdiTextOverlay {
+    pub fn new() -> Self {
+        Self {
+            fonts: Vec::with_capacity(12),
+            mask: None,
+            wide_buf: [0; 96],
+        }
+    }
+
+    fn get_or_create_font(&mut self, size_px: i32, bold: bool, mono: bool) -> Result<HFONT> {
+        let size_px = size_px.clamp(8, 48);
+        if let Some(entry) = self
+            .fonts
+            .iter()
+            .find(|e| e.size_px == size_px && e.bold == bold && e.mono == mono)
+        {
+            return Ok(entry.font);
+        }
+        let weight = if bold { 600 } else { 400 };
+        let face = if mono {
+            w!("Consolas")
+        } else {
+            w!("Segoe UI Variable Text")
+        };
+        // SAFETY: Creating antialiased GDI font; owned by FontCacheEntry.
+        let font = unsafe {
+            CreateFontW(
+                -size_px,
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                ANTIALIASED_QUALITY,
+                0,
+                face,
+            )
+        };
+        if font.is_invalid() {
+            return Err(AppError::Win32("CreateFontW", 0));
+        }
+        self.fonts.push(FontCacheEntry {
+            size_px,
+            bold,
+            mono,
+            font,
+        });
+        Ok(font)
+    }
+
+    fn ensure_mask(&mut self, width: i32, height: i32) -> Result<()> {
+        let need = match &self.mask {
+            Some(m) => m.width != width || m.height != height,
+            None => true,
+        };
+        if need {
+            self.mask = Some(DibSurface::new(width, height)?);
+        }
+        Ok(())
+    }
+
+    /// Composites all `TextDrawCmd` entries onto `target` with proper premultiplied alpha blending.
+    pub fn composite_cmds(&mut self, target: &mut DibSurface, cmds: &[TextDrawCmd]) -> Result<()> {
+        if cmds.is_empty() {
+            return Ok(());
+        }
+        let w = target.width;
+        let h = target.height;
+        self.ensure_mask(w, h)?;
+
+        for cmd in cmds {
+            let len = encode_utf16_into(cmd.text.as_str(), &mut self.wide_buf);
+            if len == 0 {
+                continue;
+            }
+            let font = self.get_or_create_font(cmd.font_px, cmd.bold, cmd.mono)?;
+            let mask = self
+                .mask
+                .as_mut()
+                .ok_or(AppError::Win32("missing text mask", 0))?;
+
+            let x0 = cmd.rect.left.clamp(0, w);
+            let y0 = cmd.rect.top.clamp(0, h);
+            let x1 = cmd.rect.right.clamp(0, w);
+            let y1 = cmd.rect.bottom.clamp(0, h);
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+
+            // Clear only the bounding box in the mask DIB.
+            let m_pixels = mask.pixels_mut();
+            let stride = w as usize;
+            for y in y0..y1 {
+                let row = y as usize * stride;
+                m_pixels[row + x0 as usize..row + x1 as usize].fill(0);
+            }
+
+            let hdc = mask.hdc();
+            // SAFETY: Selecting cached HFONT and drawing white coverage mask into `mask`.
+            let prev = unsafe { SelectObject(hdc, HGDIOBJ(font.0)) };
+            // SAFETY: Setting transparent background and white ink for alpha coverage extraction.
+            unsafe {
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, COLORREF(0x00FF_FFFF));
+            }
+            let align_flag = match cmd.align {
+                TextAlign::Left => DT_LEFT,
+                TextAlign::Center => DT_CENTER,
+                TextAlign::Right => DT_RIGHT,
+            };
+            let mut rc = RECT {
+                left: x0,
+                top: y0,
+                right: x1,
+                bottom: y1,
+            };
+            // SAFETY: Drawing UTF-16 text slice into `hdc` inside valid `rc`.
+            unsafe {
+                DrawTextW(
+                    hdc,
+                    &mut self.wide_buf[..len],
+                    &mut rc,
+                    align_flag | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+            // SAFETY: Restoring previous HFONT before reading mask pixels.
+            let _ = unsafe { SelectObject(hdc, prev) };
+
+            let src_pixels = mask.pixels();
+            let dst_pixels = target.pixels_mut();
+            blend_text_mask(src_pixels, dst_pixels, stride, x0, y0, x1, y1, cmd.color);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn measure_cmd_size(&mut self, cmd: &TextDrawCmd) -> Result<(i32, i32)> {
+        let len = encode_utf16_into(cmd.text.as_str(), &mut self.wide_buf);
+        if len == 0 {
+            return Ok((0, 0));
+        }
+        self.ensure_mask(16, 16)?;
+        let font = self.get_or_create_font(cmd.font_px, cmd.bold, cmd.mono)?;
+        let mask = self
+            .mask
+            .as_ref()
+            .ok_or(AppError::Win32("missing text mask", 0))?;
+        let hdc = mask.hdc();
+        // SAFETY: Selecting cached HFONT to measure UTF-16 text extent with DT_CALCRECT.
+        let prev = unsafe { SelectObject(hdc, HGDIOBJ(font.0)) };
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        // SAFETY: Measuring valid UTF-16 slice in owned `hdc`.
+        unsafe {
+            DrawTextW(
+                hdc,
+                &mut self.wide_buf[..len],
+                &mut rc,
+                windows::Win32::Graphics::Gdi::DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+        // SAFETY: Restoring previous HFONT.
+        let _ = unsafe { SelectObject(hdc, prev) };
+        Ok((rc.right - rc.left, rc.bottom - rc.top))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blend_text_mask(
+    mask: &[u32],
+    dst: &mut [u32],
+    stride: usize,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    color: Rgba,
+) {
+    let cr = u32::from(color.r);
+    let cg = u32::from(color.g);
+    let cb = u32::from(color.b);
+    let ca = u32::from(color.a);
+
+    for y in y0..y1 {
+        let row = y as usize * stride;
+        for x in x0..x1 {
+            let idx = row + x as usize;
+            let px = mask[idx];
+            let cov = (px & 0xFF).max((px >> 8) & 0xFF).max((px >> 16) & 0xFF);
+            if cov == 0 {
+                continue;
+            }
+            let sa = (cov * ca) / 255;
+            if sa == 0 {
+                continue;
+            }
+            let sr = (cr * sa) / 255;
+            let sg = (cg * sa) / 255;
+            let sb = (cb * sa) / 255;
+
+            let d = dst[idx];
+            let da = (d >> 24) & 0xFF;
+            let dr = (d >> 16) & 0xFF;
+            let dg = (d >> 8) & 0xFF;
+            let db = d & 0xFF;
+            let inv = 255 - sa;
+
+            let oa = (sa + (da * inv) / 255).min(255);
+            let or = (sr + (dr * inv) / 255).min(255);
+            let og = (sg + (dg * inv) / 255).min(255);
+            let ob = (sb + (db * inv) / 255).min(255);
+            dst[idx] = (oa << 24) | (or << 16) | (og << 8) | ob;
+        }
+    }
 }
 
 // ============================================================================
-// Direct2D + DirectWrite backend
+// GDI + Vector Canvas Renderer (default lightweight v2 renderer)
+// ============================================================================
+
+pub struct GdiRenderer {
+    surface: Option<DibSurface>,
+    text_overlay: GdiTextOverlay,
+    text_cmds: TextCmdList,
+}
+
+impl Default for GdiRenderer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GdiRenderer {
+    pub fn new() -> Self {
+        Self {
+            surface: None,
+            text_overlay: GdiTextOverlay::new(),
+            text_cmds: TextCmdList::new(),
+        }
+    }
+
+    fn ensure_surface(&mut self, width: i32, height: i32) -> Result<()> {
+        let needs_new = match &self.surface {
+            Some(s) => s.width != width || s.height != height,
+            None => true,
+        };
+        if needs_new {
+            self.surface = Some(DibSurface::new(width, height)?);
+        }
+        Ok(())
+    }
+}
+
+impl Renderer for GdiRenderer {
+    fn name(&self) -> &'static str {
+        "gdi"
+    }
+
+    fn measure_size(
+        &mut self,
+        metrics: LayoutMetrics,
+        style: StyleTheme,
+        display_mode: DisplayMode,
+    ) -> Result<(i32, i32)> {
+        Ok(taskbar_widget_size(metrics, style, display_mode))
+    }
+
+    fn render(
+        &mut self,
+        metrics: LayoutMetrics,
+        theme: TaskbarTheme,
+        style: StyleTheme,
+        display_mode: DisplayMode,
+        units: UnitMode,
+        snap: &ResourceSnapshot,
+        history: &ResourceHistory,
+    ) -> Result<&DibSurface> {
+        let (width, height) = self.measure_size(metrics, style, display_mode)?;
+        self.ensure_surface(width, height)?;
+
+        let surface = self
+            .surface
+            .as_mut()
+            .ok_or(AppError::Win32("missing surface", 0))?;
+
+        render_taskbar_strip(
+            surface.pixels_mut(),
+            width,
+            height,
+            metrics,
+            style,
+            display_mode,
+            theme.is_light(),
+            units,
+            snap,
+            history,
+            &mut self.text_cmds,
+        );
+
+        self.text_overlay
+            .composite_cmds(surface, self.text_cmds.as_slice())?;
+
+        Ok(surface)
+    }
+}
+
+// ============================================================================
+// Direct2D + DirectWrite Renderer (optional --backend d2d)
 // ============================================================================
 
 struct ComGuard {
@@ -332,9 +670,9 @@ pub struct D2dRenderer {
     brush: Option<(TaskbarTheme, ID2D1SolidColorBrush)>,
     text_format: Option<(i32, IDWriteTextFormat)>,
     surface: Option<DibSurface>,
-    wide_up: [u16; 64],
-    wide_down: [u16; 64],
-    wide_single: [u16; 96],
+    text_overlay: GdiTextOverlay,
+    text_cmds: TextCmdList,
+    wide_buf: [u16; 96],
 }
 
 impl D2dRenderer {
@@ -375,9 +713,9 @@ impl D2dRenderer {
             brush: None,
             text_format: None,
             surface: None,
-            wide_up: [0; 64],
-            wide_down: [0; 64],
-            wide_single: [0; 96],
+            text_overlay: GdiTextOverlay::new(),
+            text_cmds: TextCmdList::new(),
+            wide_buf: [0; 96],
         })
     }
 
@@ -387,8 +725,7 @@ impl D2dRenderer {
         {
             return Ok(fmt.clone());
         }
-
-        // SAFETY: Creating DirectWrite text format for Segoe UI Variable Text (with system fallback to Segoe UI).
+        // SAFETY: Creating DirectWrite text format for Segoe UI Variable Text.
         let fmt = unsafe {
             self.dwrite_factory.CreateTextFormat(
                 w!("Segoe UI Variable Text"),
@@ -401,28 +738,15 @@ impl D2dRenderer {
             )
         }
         .map_err(|e| AppError::Win32("CreateTextFormat", e.code().0 as u32))?;
-
-        // SAFETY: Setting right-aligned horizontal & vertically centered text alignment.
+        // SAFETY: Setting trailing/center alignment on DirectWrite text format.
         unsafe {
             fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)
                 .map_err(|e| AppError::Win32("SetTextAlignment", e.code().0 as u32))?;
             fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)
                 .map_err(|e| AppError::Win32("SetParagraphAlignment", e.code().0 as u32))?;
         }
-
         self.text_format = Some((font_size_px, fmt.clone()));
         Ok(fmt)
-    }
-
-    fn ensure_surface(&mut self, width: i32, height: i32) -> Result<()> {
-        let needs_new = match &self.surface {
-            Some(s) => s.width != width || s.height != height,
-            None => true,
-        };
-        if needs_new {
-            self.surface = Some(DibSurface::new(width, height)?);
-        }
-        Ok(())
     }
 
     fn ensure_brush(&mut self, theme: TaskbarTheme) -> Result<ID2D1SolidColorBrush> {
@@ -444,218 +768,6 @@ impl D2dRenderer {
         self.brush = Some((theme, brush.clone()));
         Ok(brush)
     }
-}
-
-impl Renderer for D2dRenderer {
-    fn name(&self) -> &'static str {
-        "d2d"
-    }
-
-    fn measure_size(&mut self, metrics: LayoutMetrics, units: UnitMode) -> Result<(i32, i32)> {
-        let fmt = self.ensure_text_format(metrics.font_size_px)?;
-        let sample = widest_sample_str(metrics.mode, units);
-        let len = encode_utf16_into(sample, &mut self.wide_single);
-        // SAFETY: Measuring widest reference text with DirectWrite layout.
-        let layout = unsafe {
-            self.dwrite_factory
-                .CreateTextLayout(&self.wide_single[..len], &fmt, 1000.0, 200.0)
-        }
-        .map_err(|e| AppError::Win32("CreateTextLayout", e.code().0 as u32))?;
-
-        let mut tm = DWRITE_TEXT_METRICS::default();
-        // SAFETY: Querying computed layout metrics into valid DWRITE_TEXT_METRICS struct.
-        unsafe { layout.GetMetrics(&mut tm) }
-            .map_err(|e| AppError::Win32("GetMetrics", e.code().0 as u32))?;
-
-        let text_w = tm.widthIncludingTrailingWhitespace.max(tm.width).ceil() as i32;
-        let width = text_w + metrics.h_padding_px * 2;
-        Ok((width.max(40), metrics.widget_height_px))
-    }
-
-    fn render(
-        &mut self,
-        up: &str,
-        down: &str,
-        metrics: LayoutMetrics,
-        theme: TaskbarTheme,
-        units: UnitMode,
-    ) -> Result<&DibSurface> {
-        let (width, height) = self.measure_size(metrics, units)?;
-        self.ensure_surface(width, height)?;
-        let fmt = self.ensure_text_format(metrics.font_size_px)?;
-        let brush = self.ensure_brush(theme)?;
-
-        let surface_hdc = self
-            .surface
-            .as_ref()
-            .ok_or(AppError::Win32("missing surface", 0))?
-            .hdc();
-
-        let bind_rect = RECT {
-            left: 0,
-            top: 0,
-            right: width,
-            bottom: height,
-        };
-
-        // SAFETY: Binding memory DIB DC to D2D DC render target.
-        unsafe { self.target.BindDC(surface_hdc, &bind_rect) }
-            .map_err(|e| AppError::Win32("BindDC", e.code().0 as u32))?;
-
-        // SAFETY: BeginDraw -> Clear(1/255 alpha) -> DrawText -> EndDraw sequence on bound DIB.
-        unsafe {
-            self.target.BeginDraw();
-            // 1/255 alpha keeps transparent background hit-testable for right-click & hover.
-            let clear = D2D1_COLOR_F {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 1.0 / 255.0,
-            };
-            self.target.Clear(Some(&clear));
-
-            let left = metrics.h_padding_px as f32;
-            let right = (width - metrics.h_padding_px) as f32;
-
-            match metrics.mode {
-                LayoutMode::TwoLine => {
-                    let top_pad = metrics.v_padding_px as f32;
-                    let mid = (height as f32) * 0.5;
-                    let bottom_pad = (height - metrics.v_padding_px) as f32;
-
-                    let up_len = encode_utf16_into(up, &mut self.wide_up);
-                    let down_len = encode_utf16_into(down, &mut self.wide_down);
-
-                    let up_rect = D2D_RECT_F {
-                        left,
-                        top: top_pad,
-                        right,
-                        bottom: mid,
-                    };
-                    let down_rect = D2D_RECT_F {
-                        left,
-                        top: mid,
-                        right,
-                        bottom: bottom_pad,
-                    };
-                    self.target.DrawText(
-                        &self.wide_up[..up_len],
-                        &fmt,
-                        &up_rect,
-                        &brush,
-                        D2D1_DRAW_TEXT_OPTIONS_NONE,
-                        DWRITE_MEASURING_MODE_NATURAL,
-                    );
-                    self.target.DrawText(
-                        &self.wide_down[..down_len],
-                        &fmt,
-                        &down_rect,
-                        &brush,
-                        D2D1_DRAW_TEXT_OPTIONS_NONE,
-                        DWRITE_MEASURING_MODE_NATURAL,
-                    );
-                }
-                LayoutMode::SingleLine => {
-                    let single_len = format_single_line_utf16(up, down, &mut self.wide_single);
-                    let rect = D2D_RECT_F {
-                        left,
-                        top: 0.0,
-                        right,
-                        bottom: height as f32,
-                    };
-                    self.target.DrawText(
-                        &self.wide_single[..single_len],
-                        &fmt,
-                        &rect,
-                        &brush,
-                        D2D1_DRAW_TEXT_OPTIONS_NONE,
-                        DWRITE_MEASURING_MODE_NATURAL,
-                    );
-                }
-            }
-
-            self.target
-                .EndDraw(None, None)
-                .map_err(|e| AppError::Win32("EndDraw", e.code().0 as u32))?;
-        }
-
-        self.surface
-            .as_ref()
-            .ok_or(AppError::Win32("missing surface", 0))
-    }
-}
-
-// ============================================================================
-// GDI backend
-// ============================================================================
-
-struct FontGuard {
-    font: HFONT,
-    size_px: i32,
-}
-
-impl Drop for FontGuard {
-    fn drop(&mut self) {
-        if !self.font.is_invalid() {
-            // SAFETY: `self.font` was created by CreateFontW and is owned by FontGuard.
-            let _ = unsafe { DeleteObject(HGDIOBJ(self.font.0)) };
-        }
-    }
-}
-
-pub struct GdiRenderer {
-    font: Option<FontGuard>,
-    surface: Option<DibSurface>,
-    wide_up: [u16; 64],
-    wide_down: [u16; 64],
-    wide_single: [u16; 96],
-}
-
-impl GdiRenderer {
-    pub fn new() -> Self {
-        Self {
-            font: None,
-            surface: None,
-            wide_up: [0; 64],
-            wide_down: [0; 64],
-            wide_single: [0; 96],
-        }
-    }
-
-    fn ensure_font(&mut self, font_size_px: i32) -> Result<HFONT> {
-        if let Some(guard) = &self.font
-            && guard.size_px == font_size_px
-        {
-            return Ok(guard.font);
-        }
-        // SAFETY: Creating Segoe UI Variable Text GDI font with grayscale AA (`ANTIALIASED_QUALITY`).
-        let font = unsafe {
-            CreateFontW(
-                -font_size_px,
-                0,
-                0,
-                0,
-                400,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                ANTIALIASED_QUALITY,
-                0,
-                w!("Segoe UI Variable Text"),
-            )
-        };
-        if font.is_invalid() {
-            return Err(AppError::Win32("CreateFontW", 0));
-        }
-        self.font = Some(FontGuard {
-            font,
-            size_px: font_size_px,
-        });
-        Ok(font)
-    }
 
     fn ensure_surface(&mut self, width: i32, height: i32) -> Result<()> {
         let needs_new = match &self.surface {
@@ -669,135 +781,130 @@ impl GdiRenderer {
     }
 }
 
-impl Renderer for GdiRenderer {
+impl Renderer for D2dRenderer {
     fn name(&self) -> &'static str {
-        "gdi"
+        "d2d"
     }
 
-    fn measure_size(&mut self, metrics: LayoutMetrics, units: UnitMode) -> Result<(i32, i32)> {
-        self.ensure_surface(1, 1)?;
-        let font = self.ensure_font(metrics.font_size_px)?;
-        let hdc = self
-            .surface
-            .as_ref()
-            .ok_or(AppError::Win32("missing surface", 0))?
-            .hdc();
-
-        // SAFETY: Selecting cached HFONT into memory DC to measure text extents; restored immediately.
-        let prev = unsafe { SelectObject(hdc, HGDIOBJ(font.0)) };
-        let sample = widest_sample_str(metrics.mode, units);
-        let len = encode_utf16_into(sample, &mut self.wide_single);
-        let mut sz = SIZE::default();
-        // SAFETY: Measuring UTF-16 slice length with valid HDC and SIZE pointer.
-        let ok = unsafe { GetTextExtentPoint32W(hdc, &self.wide_single[..len], &mut sz) }.as_bool();
-        // SAFETY: Restoring previous font object.
-        let _ = unsafe { SelectObject(hdc, prev) };
-        if !ok {
-            return Err(AppError::Win32("GetTextExtentPoint32W", 0));
+    fn measure_size(
+        &mut self,
+        metrics: LayoutMetrics,
+        style: StyleTheme,
+        display_mode: DisplayMode,
+    ) -> Result<(i32, i32)> {
+        if style == StyleTheme::Classic && display_mode == DisplayMode::NetSpeedOnly {
+            let fmt = self.ensure_text_format(metrics.font_size_px)?;
+            let sample = if metrics.mode == LayoutMode::TwoLine {
+                "↑ 999.9 MB/s"
+            } else {
+                "↑ 999.9 MB/s  ↓ 999.9 MB/s"
+            };
+            let len = encode_utf16_into(sample, &mut self.wide_buf);
+            // SAFETY: Measuring reference text layout via DirectWrite.
+            let layout = unsafe {
+                self.dwrite_factory
+                    .CreateTextLayout(&self.wide_buf[..len], &fmt, 1000.0, 200.0)
+            }
+            .map_err(|e| AppError::Win32("CreateTextLayout", e.code().0 as u32))?;
+            let mut tm = DWRITE_TEXT_METRICS::default();
+            // SAFETY: Reading DirectWrite layout metrics.
+            unsafe { layout.GetMetrics(&mut tm) }
+                .map_err(|e| AppError::Win32("GetMetrics", e.code().0 as u32))?;
+            let w = tm.widthIncludingTrailingWhitespace.max(tm.width).ceil() as i32
+                + metrics.h_padding_px * 2;
+            return Ok((w.max(40), metrics.widget_height_px));
         }
-        let width = sz.cx + metrics.h_padding_px * 2 + 4;
-        Ok((width.max(40), metrics.widget_height_px))
+        Ok(taskbar_widget_size(metrics, style, display_mode))
     }
 
     fn render(
         &mut self,
-        up: &str,
-        down: &str,
         metrics: LayoutMetrics,
         theme: TaskbarTheme,
+        style: StyleTheme,
+        display_mode: DisplayMode,
         units: UnitMode,
+        snap: &ResourceSnapshot,
+        history: &ResourceHistory,
     ) -> Result<&DibSurface> {
-        let (width, height) = self.measure_size(metrics, units)?;
+        let (width, height) = self.measure_size(metrics, style, display_mode)?;
         self.ensure_surface(width, height)?;
-        let font = self.ensure_font(metrics.font_size_px)?;
 
-        let up_len = encode_utf16_into(up, &mut self.wide_up);
-        let down_len = encode_utf16_into(down, &mut self.wide_down);
-        let single_len = if metrics.mode == LayoutMode::SingleLine {
-            format_single_line_utf16(up, down, &mut self.wide_single)
-        } else {
-            0
-        };
+        if style == StyleTheme::Classic && display_mode == DisplayMode::NetSpeedOnly {
+            let fmt = self.ensure_text_format(metrics.font_size_px)?;
+            let brush = self.ensure_brush(theme)?;
+            let surface = self
+                .surface
+                .as_mut()
+                .ok_or(AppError::Win32("missing surface", 0))?;
+            render_taskbar_strip(
+                surface.pixels_mut(),
+                width,
+                height,
+                metrics,
+                style,
+                display_mode,
+                theme.is_light(),
+                units,
+                snap,
+                history,
+                &mut self.text_cmds,
+            );
+            let bind_rect = RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            };
+            // SAFETY: Binding memory DIB DC to D2D DC render target.
+            unsafe { self.target.BindDC(surface.hdc(), &bind_rect) }
+                .map_err(|e| AppError::Win32("BindDC", e.code().0 as u32))?;
+            // SAFETY: BeginDraw -> DrawText for each emitted command -> EndDraw.
+            unsafe {
+                self.target.BeginDraw();
+                for cmd in self.text_cmds.as_slice() {
+                    let len = encode_utf16_into(cmd.text.as_str(), &mut self.wide_buf);
+                    let r = D2D_RECT_F {
+                        left: cmd.rect.left as f32,
+                        top: cmd.rect.top as f32,
+                        right: cmd.rect.right as f32,
+                        bottom: cmd.rect.bottom as f32,
+                    };
+                    self.target.DrawText(
+                        &self.wide_buf[..len],
+                        &fmt,
+                        &r,
+                        &brush,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+                self.target
+                    .EndDraw(None, None)
+                    .map_err(|e| AppError::Win32("EndDraw", e.code().0 as u32))?;
+            }
+            return Ok(surface);
+        }
 
         let surface = self
             .surface
             .as_mut()
             .ok_or(AppError::Win32("missing surface", 0))?;
-        surface.pixels_mut().fill(0x0000_0000);
-        let hdc = surface.hdc();
-
-        // SAFETY: Selecting cached HFONT and setting white text over zeroed DIB so coverage = luminance.
-        let prev = unsafe { SelectObject(hdc, HGDIOBJ(font.0)) };
-        // SAFETY: Setting transparent text background and white foreground for coverage mask.
-        unsafe {
-            SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, COLORREF(0x00FF_FFFF));
-        }
-
-        let left = metrics.h_padding_px;
-        let right = width - metrics.h_padding_px;
-        let flags = DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
-
-        match metrics.mode {
-            LayoutMode::TwoLine => {
-                let mid = height / 2;
-                let mut up_rect = RECT {
-                    left,
-                    top: metrics.v_padding_px,
-                    right,
-                    bottom: mid,
-                };
-                let mut down_rect = RECT {
-                    left,
-                    top: mid,
-                    right,
-                    bottom: height - metrics.v_padding_px,
-                };
-                // SAFETY: Drawing UTF-16 slices into `hdc` with valid RECTs.
-                unsafe {
-                    DrawTextW(hdc, &mut self.wide_up[..up_len], &mut up_rect, flags);
-                    DrawTextW(hdc, &mut self.wide_down[..down_len], &mut down_rect, flags);
-                }
-            }
-            LayoutMode::SingleLine => {
-                let mut rect = RECT {
-                    left,
-                    top: 0,
-                    right,
-                    bottom: height,
-                };
-                // SAFETY: Drawing UTF-16 slice into `hdc` with valid RECT.
-                unsafe {
-                    DrawTextW(hdc, &mut self.wide_single[..single_len], &mut rect, flags);
-                }
-            }
-        }
-
-        // SAFETY: Restoring previous HFONT before modifying DIB pixels directly.
-        let _ = unsafe { SelectObject(hdc, prev) };
-
-        let (tr, tg, tb) = theme.text_rgb();
-        let tr = u32::from(tr);
-        let tg = u32::from(tg);
-        let tb = u32::from(tb);
-
-        for px in surface.pixels_mut().iter_mut() {
-            let b = *px & 0xFF;
-            let g = (*px >> 8) & 0xFF;
-            let r = (*px >> 16) & 0xFF;
-            let cov = r.max(g).max(b);
-            if cov == 0 {
-                // Alpha = 1/255 keeps transparent widget hit-testable for right-click & hover.
-                *px = 0x0100_0000;
-            } else {
-                let a = cov.max(1);
-                let pr = (tr * a) / 255;
-                let pg = (tg * a) / 255;
-                let pb = (tb * a) / 255;
-                *px = (a << 24) | (pr << 16) | (pg << 8) | pb;
-            }
-        }
-
+        render_taskbar_strip(
+            surface.pixels_mut(),
+            width,
+            height,
+            metrics,
+            style,
+            display_mode,
+            theme.is_light(),
+            units,
+            snap,
+            history,
+            &mut self.text_cmds,
+        );
+        self.text_overlay
+            .composite_cmds(surface, self.text_cmds.as_slice())?;
         Ok(surface)
     }
 }
@@ -811,20 +918,18 @@ pub fn write_preview_bmp(path: &Path, surface: &DibSurface, theme: TaskbarTheme)
     let file_size = 54 + image_size;
 
     let mut out = Vec::with_capacity(file_size);
-    // BITMAPFILEHEADER (14 bytes)
     out.extend_from_slice(b"BM");
     out.extend_from_slice(&(file_size as u32).to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&54u32.to_le_bytes());
 
-    // BITMAPINFOHEADER (40 bytes)
     out.extend_from_slice(&40u32.to_le_bytes());
     out.extend_from_slice(&(w as i32).to_le_bytes());
-    out.extend_from_slice(&(h as i32).to_le_bytes()); // positive height = bottom-up BMP
+    out.extend_from_slice(&(h as i32).to_le_bytes());
     out.extend_from_slice(&1u16.to_le_bytes());
     out.extend_from_slice(&24u16.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&(image_size as u32).to_le_bytes());
     out.extend_from_slice(&2835u32.to_le_bytes());
     out.extend_from_slice(&2835u32.to_le_bytes());
@@ -859,4 +964,123 @@ pub fn write_preview_bmp(path: &Path, surface: &DibSurface, theme: TaskbarTheme)
     let mut file = File::create(path)?;
     file.write_all(&out)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::draw::{FLYOUT_HEIGHT_DIP, FLYOUT_WIDTH_DIP, render_resource_flyout};
+    use crate::layout::compute_layout_metrics;
+    use crate::resources::{DiskSnapshot, MemorySnapshot};
+
+    #[test]
+    fn all_styles_modes_dpis_fit_without_clipping() {
+        let mut overlay = GdiTextOverlay::new();
+        let mut cmds = TextCmdList::new();
+        let snap = ResourceSnapshot {
+            cpu_pct: 100.0,
+            cpu_user_pct: 68.0,
+            cpu_system_pct: 32.0,
+            memory: MemorySnapshot::from_totals(16 * 1024 * 1024 * 1024, 0),
+            disk: DiskSnapshot {
+                activity_pct: 100.0,
+                read_bps: 120_000_000.0,
+                write_bps: 45_000_000.0,
+                volume_used_bytes: 256 * 1024 * 1024 * 1024,
+                volume_total_bytes: 512 * 1024 * 1024 * 1024,
+                volume_used_pct: 50.0,
+            },
+            net_up_bps: 12.4 * 1024.0 * 1024.0,
+            net_down_bps: 148.0 * 1024.0 * 1024.0,
+            net_total_in_bytes: 9_850_000_000,
+            net_total_out_bytes: 1_420_000_000,
+        };
+        let mut hist = ResourceHistory::new();
+        hist.push_sample(80.0, 50.0, 30.0, 100.0, 100.0, 148_000_000.0, 12_400_000.0);
+
+        for style in StyleTheme::ALL {
+            for mode in [
+                DisplayMode::ResourceMonitor,
+                DisplayMode::CompactPill,
+                DisplayMode::NetSpeedOnly,
+            ] {
+                for &dpi in &[96u32, 144, 192] {
+                    for &tb_dip in &[48i32, 32] {
+                        let tb_px = ((tb_dip * dpi as i32) + 48) / 96;
+                        for &prefer_two in &[true, false] {
+                            let metrics = compute_layout_metrics(tb_px, dpi, prefer_two);
+                            let (w, h) = taskbar_widget_size(metrics, style, mode);
+                            let mut pixels = vec![0u32; (w * h) as usize];
+                            for &units in &[UnitMode::Bytes, UnitMode::Bits] {
+                                render_taskbar_strip(
+                                    &mut pixels,
+                                    w,
+                                    h,
+                                    metrics,
+                                    style,
+                                    mode,
+                                    false,
+                                    units,
+                                    &snap,
+                                    &hist,
+                                    &mut cmds,
+                                );
+                                for cmd in cmds.as_slice() {
+                                    let (tw, _th) =
+                                        overlay.measure_cmd_size(cmd).expect("measure_cmd_size");
+                                    assert!(
+                                        tw <= cmd.rect.width(),
+                                        "CLIPPED strip text {:?} (tw={} > rect_w={}) style={:?} mode={:?} layout={:?} dpi={} tb_dip={} units={:?}",
+                                        cmd.text.as_str(),
+                                        tw,
+                                        cmd.rect.width(),
+                                        style,
+                                        mode,
+                                        metrics.mode,
+                                        dpi,
+                                        tb_dip,
+                                        units,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Also verify flyout text widths across all 11 styles at 96 & 144 DPI.
+            for &dpi in &[96u32, 144] {
+                let scale = dpi as i32;
+                let fw = (FLYOUT_WIDTH_DIP * scale + 48) / 96;
+                let fh = (FLYOUT_HEIGHT_DIP * scale + 48) / 96;
+                let mut fbuf = vec![0u32; (fw * fh) as usize];
+                render_resource_flyout(
+                    &mut fbuf,
+                    fw,
+                    fh,
+                    dpi,
+                    style,
+                    false,
+                    UnitMode::Bytes,
+                    &snap,
+                    &hist,
+                    &mut cmds,
+                );
+                for cmd in cmds.as_slice() {
+                    let (tw, _th) = overlay
+                        .measure_cmd_size(cmd)
+                        .expect("measure_cmd_size flyout");
+                    assert!(
+                        tw <= cmd.rect.width(),
+                        "CLIPPED flyout text {:?} (tw={} > rect_w={}) style={:?} dpi={}",
+                        cmd.text.as_str(),
+                        tw,
+                        cmd.rect.width(),
+                        style,
+                        dpi,
+                    );
+                }
+            }
+        }
+    }
 }

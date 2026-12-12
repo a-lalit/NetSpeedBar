@@ -1,0 +1,3492 @@
+#![forbid(unsafe_code)]
+
+use std::f32::consts::PI;
+
+use crate::format::{StackStr, UnitMode, format_arrow_speed, format_speed, format_total_bytes};
+use crate::history::ResourceHistory;
+use crate::layout::{LayoutMetrics, LayoutMode, RectPx};
+use crate::resources::{
+    DisplayMode, ResourceSnapshot, format_cpu_ram_line, format_gb_pair, format_int,
+    format_net_compact, format_pct,
+};
+use crate::theme::{Rgba, StyleTheme, ThemePalette};
+
+pub const MAX_TEXT_CMDS: usize = 56;
+pub const FLYOUT_WIDTH_DIP: i32 = 348;
+pub const FLYOUT_HEIGHT_DIP: i32 = 380;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextAlign {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TextDrawCmd {
+    pub text: StackStr<48>,
+    pub rect: RectPx,
+    pub font_px: i32,
+    pub bold: bool,
+    pub mono: bool,
+    pub align: TextAlign,
+    pub color: Rgba,
+}
+
+impl Default for TextDrawCmd {
+    fn default() -> Self {
+        Self {
+            text: StackStr::empty(),
+            rect: RectPx {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            font_px: 12,
+            bold: false,
+            mono: false,
+            align: TextAlign::Left,
+            color: Rgba::rgb(255, 255, 255),
+        }
+    }
+}
+
+/// Fixed-capacity stack buffer of text draw commands (zero heap allocations per tick).
+pub struct TextCmdList {
+    cmds: [TextDrawCmd; MAX_TEXT_CMDS],
+    len: usize,
+}
+
+impl Default for TextCmdList {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TextCmdList {
+    pub fn new() -> Self {
+        Self {
+            cmds: [TextDrawCmd::default(); MAX_TEXT_CMDS],
+            len: 0,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push(
+        &mut self,
+        text: &str,
+        rect: RectPx,
+        font_px: i32,
+        bold: bool,
+        mono: bool,
+        align: TextAlign,
+        color: Rgba,
+    ) {
+        if self.len >= MAX_TEXT_CMDS {
+            return;
+        }
+        let mut s = StackStr::<48>::empty();
+        s.push_bytes(text.as_bytes());
+        self.cmds[self.len] = TextDrawCmd {
+            text: s,
+            rect,
+            font_px: font_px.max(8),
+            bold,
+            mono,
+            align,
+            color,
+        };
+        self.len += 1;
+    }
+
+    pub fn as_slice(&self) -> &[TextDrawCmd] {
+        &self.cmds[..self.len]
+    }
+}
+
+/// Premultiplied BGRA 2D canvas operating directly on a `DibSurface` pixel slice.
+pub struct Canvas<'a> {
+    pixels: &'a mut [u32],
+    width: i32,
+    height: i32,
+}
+
+impl<'a> Canvas<'a> {
+    pub fn new(pixels: &'a mut [u32], width: i32, height: i32) -> Self {
+        Self {
+            pixels,
+            width: width.max(0),
+            height: height.max(0),
+        }
+    }
+
+    pub fn clear(&mut self, color: Rgba) {
+        self.pixels.fill(color.to_premul_bgra());
+    }
+
+    #[inline]
+    pub fn blend_pixel(&mut self, x: i32, y: i32, color: Rgba, coverage: f32) {
+        if x < 0 || y < 0 || x >= self.width || y >= self.height {
+            return;
+        }
+        let cov = coverage.clamp(0.0, 1.0);
+        if cov <= 0.001 || color.a == 0 {
+            return;
+        }
+        let sa = (f32::from(color.a) / 255.0) * cov;
+        let sr = (f32::from(color.r) / 255.0) * sa;
+        let sg = (f32::from(color.g) / 255.0) * sa;
+        let sb = (f32::from(color.b) / 255.0) * sa;
+
+        let idx = (y as usize) * (self.width as usize) + (x as usize);
+        let dst = self.pixels[idx];
+        let da = f32::from(((dst >> 24) & 0xFF) as u8) / 255.0;
+        let dr = f32::from(((dst >> 16) & 0xFF) as u8) / 255.0;
+        let dg = f32::from(((dst >> 8) & 0xFF) as u8) / 255.0;
+        let db = f32::from((dst & 0xFF) as u8) / 255.0;
+
+        let inv_sa = 1.0 - sa;
+        let oa = (sa + da * inv_sa).clamp(0.0, 1.0);
+        let or = (sr + dr * inv_sa).clamp(0.0, 1.0);
+        let og = (sg + dg * inv_sa).clamp(0.0, 1.0);
+        let ob = (sb + db * inv_sa).clamp(0.0, 1.0);
+
+        let a_u = (oa * 255.0).round() as u32;
+        let r_u = (or * 255.0).round() as u32;
+        let g_u = (og * 255.0).round() as u32;
+        let b_u = (ob * 255.0).round() as u32;
+        self.pixels[idx] = (a_u << 24) | (r_u << 16) | (g_u << 8) | b_u;
+    }
+
+    pub fn fill_rounded_rect(&mut self, rect: RectPx, radius: f32, color: Rgba) {
+        let w = rect.width() as f32;
+        let h = rect.height() as f32;
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let r = radius.clamp(0.0, (w * 0.5).min(h * 0.5));
+        let cx = rect.left as f32 + w * 0.5;
+        let cy = rect.top as f32 + h * 0.5;
+        let half_w = w * 0.5 - r;
+        let half_h = h * 0.5 - r;
+
+        let x0 = (rect.left - 1).max(0);
+        let y0 = (rect.top - 1).max(0);
+        let x1 = (rect.right + 1).min(self.width);
+        let y1 = (rect.bottom + 1).min(self.height);
+
+        for y in y0..y1 {
+            let py = y as f32 + 0.5 - cy;
+            let dy = py.abs() - half_h;
+            for x in x0..x1 {
+                let px = x as f32 + 0.5 - cx;
+                let dx = px.abs() - half_w;
+                let dist = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r;
+                if dist < 0.75 {
+                    let cov = (0.5 - dist).clamp(0.0, 1.0);
+                    self.blend_pixel(x, y, color, cov);
+                }
+            }
+        }
+    }
+
+    pub fn stroke_rounded_rect(&mut self, rect: RectPx, radius: f32, thickness: f32, color: Rgba) {
+        let w = rect.width() as f32;
+        let h = rect.height() as f32;
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let r = radius.clamp(0.0, (w * 0.5).min(h * 0.5));
+        let cx = rect.left as f32 + w * 0.5;
+        let cy = rect.top as f32 + h * 0.5;
+        let half_w = w * 0.5 - r;
+        let half_h = h * 0.5 - r;
+        let half_t = (thickness * 0.5).max(0.5);
+
+        let x0 = (rect.left - 2).max(0);
+        let y0 = (rect.top - 2).max(0);
+        let x1 = (rect.right + 2).min(self.width);
+        let y1 = (rect.bottom + 2).min(self.height);
+
+        for y in y0..y1 {
+            let py = y as f32 + 0.5 - cy;
+            let dy = py.abs() - half_h;
+            for x in x0..x1 {
+                let px = x as f32 + 0.5 - cx;
+                let dx = px.abs() - half_w;
+                let dist = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r;
+                let band = dist.abs() - half_t;
+                if band < 0.75 {
+                    let cov = (0.5 - band).clamp(0.0, 1.0);
+                    self.blend_pixel(x, y, color, cov);
+                }
+            }
+        }
+    }
+
+    pub fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, color: Rgba) {
+        let x0 = ((cx - radius - 1.5).floor() as i32).max(0);
+        let y0 = ((cy - radius - 1.5).floor() as i32).max(0);
+        let x1 = ((cx + radius + 1.5).ceil() as i32).min(self.width);
+        let y1 = ((cy + radius + 1.5).ceil() as i32).min(self.height);
+        for y in y0..y1 {
+            let dy = y as f32 + 0.5 - cy;
+            for x in x0..x1 {
+                let dx = x as f32 + 0.5 - cx;
+                let dist = dx.hypot(dy) - radius;
+                if dist < 0.75 {
+                    let cov = (0.5 - dist).clamp(0.0, 1.0);
+                    self.blend_pixel(x, y, color, cov);
+                }
+            }
+        }
+    }
+
+    /// Draws an anti-aliased circular arc from `start_deg` sweeping `sweep_deg` clockwise (0 deg = 12 o'clock).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_arc(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        thickness: f32,
+        start_deg: f32,
+        sweep_deg: f32,
+        color: Rgba,
+    ) {
+        if sweep_deg.abs() <= 0.1 || radius <= 0.5 {
+            return;
+        }
+        let half_t = (thickness * 0.5).max(0.6);
+        let outer = radius + half_t + 1.5;
+        let x0 = ((cx - outer).floor() as i32).max(0);
+        let y0 = ((cy - outer).floor() as i32).max(0);
+        let x1 = ((cx + outer).ceil() as i32).min(self.width);
+        let y1 = ((cy + outer).ceil() as i32).min(self.height);
+
+        let full = sweep_deg.abs() >= 359.5;
+        let start_norm = start_deg.rem_euclid(360.0);
+        let sweep = sweep_deg.clamp(0.0, 360.0);
+
+        for y in y0..y1 {
+            let dy = y as f32 + 0.5 - cy;
+            for x in x0..x1 {
+                let dx = x as f32 + 0.5 - cx;
+                let r = dx.hypot(dy);
+                let ring_d = (r - radius).abs() - half_t;
+                if ring_d >= 0.75 {
+                    continue;
+                }
+                let radial_cov = (0.5 - ring_d).clamp(0.0, 1.0);
+                if full {
+                    self.blend_pixel(x, y, color, radial_cov);
+                } else {
+                    let deg = (dx.atan2(-dy) * (180.0 / PI)).rem_euclid(360.0);
+                    let rel = (deg - start_norm).rem_euclid(360.0);
+                    if rel <= sweep {
+                        self.blend_pixel(x, y, color, radial_cov);
+                    }
+                }
+            }
+        }
+        if !full {
+            let s_rad = (start_norm - 90.0).to_radians();
+            let e_rad = (start_norm + sweep - 90.0).to_radians();
+            self.fill_circle(
+                cx + radius * s_rad.cos(),
+                cy + radius * s_rad.sin(),
+                half_t,
+                color,
+            );
+            self.fill_circle(
+                cx + radius * e_rad.cos(),
+                cy + radius * e_rad.sin(),
+                half_t,
+                color,
+            );
+        }
+    }
+
+    pub fn draw_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: Rgba) {
+        let half_t = (thickness * 0.5).max(0.5);
+        let min_x = ((x0.min(x1) - half_t - 1.5).floor() as i32).max(0);
+        let max_x = ((x0.max(x1) + half_t + 1.5).ceil() as i32).min(self.width);
+        let min_y = ((y0.min(y1) - half_t - 1.5).floor() as i32).max(0);
+        let max_y = ((y0.max(y1) + half_t + 1.5).ceil() as i32).min(self.height);
+
+        let vx = x1 - x0;
+        let vy = y1 - y0;
+        let len_sq = vx * vx + vy * vy;
+        if len_sq < 1e-6 {
+            self.fill_circle(x0, y0, half_t, color);
+            return;
+        }
+
+        for y in min_y..max_y {
+            let py = y as f32 + 0.5;
+            for x in min_x..max_x {
+                let px = x as f32 + 0.5;
+                let t = (((px - x0) * vx + (py - y0) * vy) / len_sq).clamp(0.0, 1.0);
+                let cx = x0 + vx * t;
+                let cy = y0 + vy * t;
+                let d = (px - cx).hypot(py - cy) - half_t;
+                if d < 0.75 {
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    self.blend_pixel(x, y, color, cov);
+                }
+            }
+        }
+    }
+
+    pub fn draw_dashed_hline(&mut self, left: i32, right: i32, y: i32, color: Rgba) {
+        for x in left..right {
+            if ((x - left) / 4) % 2 == 0 {
+                self.blend_pixel(x, y, color, 1.0);
+            }
+        }
+    }
+
+    /// Renders a smooth filled sparkline area + crisp stroke from a slice of `0.0..=1.0` values.
+    pub fn draw_sparkline(&mut self, rect: RectPx, values: &[f32], stroke: Rgba, fill_alpha: u8) {
+        let w = rect.width();
+        let h = rect.height();
+        if w <= 2 || h <= 2 || values.is_empty() {
+            return;
+        }
+        let n = values.len();
+        let x_start = rect.left;
+        let y_bottom = rect.bottom as f32 - 1.0;
+        let y_span = (h as f32 - 3.0).max(1.0);
+
+        for px in 0..w {
+            let frac = if w > 1 {
+                px as f32 / (w - 1) as f32
+            } else {
+                0.0
+            };
+            let v = sample_series(values, frac);
+            let top_y = y_bottom - v * y_span;
+            let yi_start = (top_y.ceil() as i32).max(rect.top);
+            for y in yi_start..rect.bottom {
+                let depth = ((y as f32 - top_y) / y_span.max(1.0)).clamp(0.0, 1.0);
+                let a = (f32::from(fill_alpha) * (1.0 - depth * 0.65)).round() as u8;
+                self.blend_pixel(x_start + px, y, stroke.with_alpha(a), 1.0);
+            }
+        }
+
+        let segs = n.max(2) - 1;
+        let mut prev_x = rect.left as f32 + 0.5;
+        let mut prev_y = y_bottom - values[0].clamp(0.0, 1.0) * y_span;
+        for i in 1..=segs {
+            let frac = i as f32 / segs as f32;
+            let x = rect.left as f32 + 0.5 + frac * (w as f32 - 1.0);
+            let y = y_bottom - sample_series(values, frac) * y_span;
+            self.draw_line(prev_x, prev_y, x, y, 1.6, stroke);
+            prev_x = x;
+            prev_y = y;
+        }
+    }
+
+    /// Renders a true 3-layer stacked area chart (User bottom, System middle, Disk/IO top).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_stacked_3layer(
+        &mut self,
+        rect: RectPx,
+        s1: &[f32],
+        s2: &[f32],
+        s3: &[f32],
+        c1: Rgba,
+        c2: Rgba,
+        c3: Rgba,
+    ) {
+        let w = rect.width();
+        let h = rect.height();
+        if w <= 2 || h <= 2 {
+            return;
+        }
+        let y_bot = rect.bottom as f32 - 1.0;
+        let y_span = (h as f32 - 2.0).max(1.0);
+
+        for px in 0..w {
+            let frac = if w > 1 {
+                px as f32 / (w - 1) as f32
+            } else {
+                0.0
+            };
+            let v1 = sample_series(s1, frac);
+            let v2 = (v1 + sample_series(s2, frac)).clamp(0.0, 1.0);
+            let v3 = (v2 + sample_series(s3, frac)).clamp(0.0, 1.0);
+
+            let y1 = (y_bot - v1 * y_span).round() as i32;
+            let y2 = (y_bot - v2 * y_span).round() as i32;
+            let y3 = (y_bot - v3 * y_span).round() as i32;
+            let x = rect.left + px;
+
+            for y in y3.max(rect.top)..y2.clamp(rect.top, rect.bottom) {
+                self.blend_pixel(x, y, c3.with_alpha(230), 1.0);
+            }
+            for y in y2.max(rect.top)..y1.clamp(rect.top, rect.bottom) {
+                self.blend_pixel(x, y, c2.with_alpha(235), 1.0);
+            }
+            for y in y1.max(rect.top)..rect.bottom {
+                self.blend_pixel(x, y, c1.with_alpha(240), 1.0);
+            }
+        }
+    }
+
+    /// Renders a liquid-fill rounded tank with sinusoidal wave crest & frosted glass border.
+    pub fn draw_liquid_tank(
+        &mut self,
+        rect: RectPx,
+        level: f32,
+        fill_color: Rgba,
+        border_color: Rgba,
+        phase: f32,
+    ) {
+        let w = rect.width();
+        let h = rect.height();
+        if w <= 4 || h <= 4 {
+            return;
+        }
+        let radius = (w.min(h) as f32 * 0.28).clamp(4.0, 14.0);
+        self.fill_rounded_rect(rect, radius, Rgba::new(0x0F, 0x17, 0x2A, 185));
+
+        let lv = level.clamp(0.08, 0.96);
+        let fill_top_base = rect.bottom as f32 - lv * (h as f32 - 3.0);
+        let wave_amp = (h as f32 * 0.04).clamp(1.2, 3.2);
+
+        let cx = rect.left as f32 + w as f32 * 0.5;
+        let cy = rect.top as f32 + h as f32 * 0.5;
+        let half_w = w as f32 * 0.5 - radius;
+        let half_h = h as f32 * 0.5 - radius;
+
+        for y in rect.top..rect.bottom {
+            let py = y as f32 + 0.5 - cy;
+            let dy = py.abs() - half_h;
+            for x in rect.left..rect.right {
+                let px = x as f32 + 0.5 - cx;
+                let dx = px.abs() - half_w;
+                let dist = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius;
+                if dist >= 0.5 {
+                    continue;
+                }
+                let t = (x - rect.left) as f32 / w.max(1) as f32;
+                let wave_y = fill_top_base + (t * PI * 2.0 + phase).sin() * wave_amp;
+                if (y as f32) >= wave_y {
+                    let clip_cov = (0.5 - dist).clamp(0.0, 1.0);
+                    let crest = if (y as f32 - wave_y) < 1.8 {
+                        fill_color.lerp(Rgba::rgb(255, 255, 255), 0.30)
+                    } else {
+                        fill_color
+                    };
+                    self.blend_pixel(x, y, crest.with_alpha(225), clip_cov);
+                }
+            }
+        }
+
+        self.stroke_rounded_rect(rect, radius, 1.6, border_color);
+    }
+
+    /// Renders a horizontal segmented LED bar meter.
+    pub fn draw_led_bar_horizontal(
+        &mut self,
+        rect: RectPx,
+        level: f32,
+        segments: usize,
+        pal: &ThemePalette,
+    ) {
+        let segs = segments.max(4);
+        let gap = 2;
+        let total_gap = gap * (segs as i32 - 1);
+        let seg_w = ((rect.width() - total_gap) / segs as i32).max(2);
+        let lit = ((level.clamp(0.0, 1.0) * segs as f32).round() as usize).min(segs);
+
+        for i in 0..segs {
+            let x = rect.left + i as i32 * (seg_w + gap);
+            let r = RectPx {
+                left: x,
+                top: rect.top,
+                right: (x + seg_w).min(rect.right),
+                bottom: rect.bottom,
+            };
+            let frac = i as f32 / (segs - 1).max(1) as f32;
+            let color = if i < lit {
+                led_band_color(frac, pal)
+            } else {
+                pal.track_bg
+            };
+            self.fill_rounded_rect(r, 1.5, color);
+        }
+    }
+
+    /// Renders a vertical audio-style LED column with optional peak-hold segment.
+    pub fn draw_led_bar_vertical(
+        &mut self,
+        rect: RectPx,
+        level: f32,
+        peak: f32,
+        segments: usize,
+        pal: &ThemePalette,
+    ) {
+        let segs = segments.max(4);
+        let gap = 2;
+        let total_gap = gap * (segs as i32 - 1);
+        let seg_h = ((rect.height() - total_gap) / segs as i32).max(2);
+        let lit = ((level.clamp(0.0, 1.0) * segs as f32).round() as usize).min(segs);
+        let peak_idx = ((peak.clamp(0.0, 1.0) * (segs - 1) as f32).round() as usize).min(segs - 1);
+
+        for i in 0..segs {
+            let y_bottom = rect.bottom - i as i32 * (seg_h + gap);
+            let y_top = (y_bottom - seg_h).max(rect.top);
+            let r = RectPx {
+                left: rect.left,
+                top: y_top,
+                right: rect.right,
+                bottom: y_bottom,
+            };
+            let frac = i as f32 / (segs - 1).max(1) as f32;
+            let color = if i < lit {
+                led_band_color(frac, pal)
+            } else if peak > level + 0.05 && i == peak_idx {
+                led_band_color(frac, pal).with_alpha(150)
+            } else {
+                pal.track_bg
+            };
+            self.fill_rounded_rect(r, 1.4, color);
+        }
+    }
+}
+
+fn led_band_color(frac: f32, pal: &ThemePalette) -> Rgba {
+    if frac < 0.62 {
+        pal.load_low
+    } else if frac < 0.85 {
+        pal.load_mid
+    } else {
+        pal.load_high
+    }
+}
+
+fn sample_series(values: &[f32], frac: f32) -> f32 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    if values.len() == 1 {
+        return values[0].clamp(0.0, 1.0);
+    }
+    let pos = frac.clamp(0.0, 1.0) * (values.len() - 1) as f32;
+    let i0 = (pos.floor() as usize).min(values.len() - 1);
+    let i1 = (i0 + 1).min(values.len() - 1);
+    let t = pos - i0 as f32;
+    (values[i0] * (1.0 - t) + values[i1] * t).clamp(0.0, 1.0)
+}
+
+fn fill_series(ring: &crate::history::RingHistory<48>, div: f32, out: &mut [f32; 48]) -> usize {
+    let n = ring.len().min(48);
+    for (i, slot) in out.iter_mut().enumerate().take(n) {
+        *slot = (ring.get(i) / div).clamp(0.0, 1.0);
+    }
+    n
+}
+
+fn fill_net_down_series(history: &ResourceHistory, out: &mut [f32; 48]) -> usize {
+    let n = history.net_down_bps.len().min(48);
+    for (i, slot) in out.iter_mut().enumerate().take(n) {
+        *slot = history.net_down_norm(i);
+    }
+    n
+}
+
+fn fill_net_up_series(history: &ResourceHistory, out: &mut [f32; 48]) -> usize {
+    let n = history.net_up_bps.len().min(48);
+    for (i, slot) in out.iter_mut().enumerate().take(n) {
+        *slot = history.net_up_norm(i);
+    }
+    n
+}
+
+fn scale_px(dip: i32, dpi: u32) -> i32 {
+    (dip * dpi.max(96) as i32 + 48) / 96
+}
+
+const fn style_visual_width_dip(style: StyleTheme, mode: DisplayMode) -> i32 {
+    if matches!(style, StyleTheme::Classic)
+        || matches!(mode, DisplayMode::NetSpeedOnly)
+        || (matches!(style, StyleTheme::Terminal) && matches!(mode, DisplayMode::ResourceMonitor))
+    {
+        return 0;
+    }
+    match style {
+        StyleTheme::Orbit => 32,
+        StyleTheme::Bento => 66,
+        _ => 56,
+    }
+}
+
+/// Computes the taskbar widget pixel dimensions for the selected style and display mode.
+pub fn taskbar_widget_size(
+    metrics: LayoutMetrics,
+    style: StyleTheme,
+    mode: DisplayMode,
+) -> (i32, i32) {
+    let h = metrics.widget_height_px;
+    let vis_w_dip = style_visual_width_dip(style, mode);
+    let chrome_dip = if vis_w_dip > 0 {
+        5 + vis_w_dip + 6 + 7
+    } else {
+        7 + 7
+    };
+
+    let text_area_dip = match (style, mode, metrics.mode) {
+        (StyleTheme::Classic, DisplayMode::NetSpeedOnly, LayoutMode::TwoLine) => 84,
+        (StyleTheme::Classic, DisplayMode::NetSpeedOnly, LayoutMode::SingleLine) => 164,
+        (_, DisplayMode::NetSpeedOnly, LayoutMode::TwoLine) => 98,
+        (_, DisplayMode::NetSpeedOnly, LayoutMode::SingleLine) => 178,
+        (_, DisplayMode::CompactPill, LayoutMode::TwoLine) => 140,
+        (_, DisplayMode::CompactPill, LayoutMode::SingleLine) => 242,
+        (StyleTheme::Terminal, DisplayMode::ResourceMonitor, LayoutMode::TwoLine) => 228,
+        (StyleTheme::Terminal, DisplayMode::ResourceMonitor, LayoutMode::SingleLine) => 372,
+        (_, DisplayMode::ResourceMonitor, LayoutMode::TwoLine) => 226,
+        (_, DisplayMode::ResourceMonitor, LayoutMode::SingleLine) => 388,
+    };
+
+    (scale_px(chrome_dip + text_area_dip, metrics.dpi).max(64), h)
+}
+
+/// Renders the compact Windows 11 taskbar strip in the active Figma style concept.
+#[allow(clippy::too_many_arguments)]
+pub fn render_taskbar_strip(
+    pixels: &mut [u32],
+    width: i32,
+    height: i32,
+    metrics: LayoutMetrics,
+    style: StyleTheme,
+    display_mode: DisplayMode,
+    system_light_taskbar: bool,
+    units: UnitMode,
+    snap: &ResourceSnapshot,
+    history: &ResourceHistory,
+    text_cmds: &mut TextCmdList,
+) {
+    text_cmds.clear();
+    let pal = style.palette(system_light_taskbar);
+    let mut canvas = Canvas::new(pixels, width, height);
+    canvas.clear(Rgba::new(0, 0, 0, 1));
+
+    let pad = scale_px(5, metrics.dpi).max(3);
+    let mono = style.uses_monospace();
+    let radius = pal.corner_radius_dip * (metrics.dpi as f32 / 96.0);
+
+    if style != StyleTheme::Classic {
+        let outer = RectPx {
+            left: 1,
+            top: 1,
+            right: width - 1,
+            bottom: height - 1,
+        };
+        canvas.fill_rounded_rect(outer, radius, pal.bar_bg);
+        canvas.stroke_rounded_rect(outer, radius, 1.0, pal.border);
+    }
+
+    // Special Concept 04 Terminal inline monospace bar when in ResourceMonitor mode
+    if style == StyleTheme::Terminal && display_mode == DisplayMode::ResourceMonitor {
+        let f_px = (metrics.font_size_px - 1).max(9);
+        let mid_y = height / 2;
+        let cpu_ram = format_cpu_ram_line(snap.cpu_pct, snap.memory.used_pct);
+        let dn = format_arrow_speed("↓", snap.net_down_bps, units);
+        let up = format_arrow_speed("↑", snap.net_up_bps, units);
+        let mut net_line = StackStr::<48>::empty();
+        net_line.push_bytes(dn.as_str().as_bytes());
+        net_line.push_bytes(b"  ");
+        net_line.push_bytes(up.as_str().as_bytes());
+
+        if metrics.mode == LayoutMode::SingleLine {
+            let split = (pad + 2 + scale_px(150, metrics.dpi)).min(width - pad - 2);
+            text_cmds.push(
+                cpu_ram.as_str(),
+                RectPx {
+                    left: pad + 2,
+                    top: 1,
+                    right: split,
+                    bottom: height - 1,
+                },
+                f_px,
+                true,
+                true,
+                TextAlign::Left,
+                pal.load_color(snap.cpu_pct),
+            );
+            text_cmds.push(
+                net_line.as_str(),
+                RectPx {
+                    left: split + scale_px(6, metrics.dpi),
+                    top: 1,
+                    right: width - pad - 2,
+                    bottom: height - 1,
+                },
+                f_px,
+                false,
+                true,
+                TextAlign::Right,
+                pal.accent_secondary,
+            );
+        } else {
+            text_cmds.push(
+                cpu_ram.as_str(),
+                RectPx {
+                    left: pad + 2,
+                    top: 1,
+                    right: width - pad - 2,
+                    bottom: mid_y,
+                },
+                f_px,
+                true,
+                true,
+                TextAlign::Left,
+                pal.load_color(snap.cpu_pct),
+            );
+            text_cmds.push(
+                net_line.as_str(),
+                RectPx {
+                    left: pad + 2,
+                    top: mid_y,
+                    right: width - pad - 2,
+                    bottom: height - 1,
+                },
+                f_px,
+                false,
+                true,
+                TextAlign::Left,
+                pal.accent_secondary,
+            );
+        }
+        return;
+    }
+
+    let vis_w_dip = style_visual_width_dip(style, display_mode);
+    let show_visual = vis_w_dip > 0;
+    let vis_w = if show_visual {
+        scale_px(vis_w_dip, metrics.dpi).min(width / 2)
+    } else {
+        0
+    };
+
+    if show_visual {
+        let vis_rect = RectPx {
+            left: pad,
+            top: pad,
+            right: pad + vis_w,
+            bottom: height - pad,
+        };
+        draw_taskbar_style_visual(
+            &mut canvas,
+            vis_rect,
+            metrics.dpi,
+            style,
+            &pal,
+            snap,
+            history,
+            text_cmds,
+        );
+    }
+
+    let text_left = if show_visual {
+        pad + vis_w + scale_px(6, metrics.dpi)
+    } else {
+        pad + 2
+    };
+    let text_right = width - pad - 2;
+    let mid_y = height / 2;
+    let bar_text_primary = if style == StyleTheme::Bento {
+        Rgba::rgb(0xF8, 0xFA, 0xFC)
+    } else {
+        pal.text_primary
+    };
+    let bar_text_muted = if style == StyleTheme::Bento {
+        Rgba::rgb(0xA1, 0xA1, 0xAA)
+    } else {
+        pal.text_muted
+    };
+
+    match display_mode {
+        DisplayMode::NetSpeedOnly => {
+            let up = format_arrow_speed("↑", snap.net_up_bps, units);
+            let down = format_arrow_speed("↓", snap.net_down_bps, units);
+            if metrics.mode == LayoutMode::TwoLine {
+                text_cmds.push(
+                    up.as_str(),
+                    RectPx {
+                        left: text_left,
+                        top: 1,
+                        right: text_right,
+                        bottom: mid_y,
+                    },
+                    metrics.font_size_px,
+                    false,
+                    mono,
+                    TextAlign::Right,
+                    if style == StyleTheme::Classic {
+                        bar_text_primary
+                    } else {
+                        pal.accent_secondary
+                    },
+                );
+                text_cmds.push(
+                    down.as_str(),
+                    RectPx {
+                        left: text_left,
+                        top: mid_y,
+                        right: text_right,
+                        bottom: height - 1,
+                    },
+                    metrics.font_size_px,
+                    false,
+                    mono,
+                    TextAlign::Right,
+                    bar_text_primary,
+                );
+            } else {
+                let mut combined = StackStr::<48>::empty();
+                combined.push_bytes(up.as_str().as_bytes());
+                combined.push_bytes(b"  ");
+                combined.push_bytes(down.as_str().as_bytes());
+                text_cmds.push(
+                    combined.as_str(),
+                    RectPx {
+                        left: text_left,
+                        top: 0,
+                        right: text_right,
+                        bottom: height,
+                    },
+                    metrics.font_size_px,
+                    false,
+                    mono,
+                    TextAlign::Right,
+                    bar_text_primary,
+                );
+            }
+        }
+        DisplayMode::CompactPill => {
+            let cpu_ram = format_cpu_ram_line(snap.cpu_pct, snap.memory.used_pct);
+            let net = format_net_compact(snap.net_down_bps, snap.net_up_bps, units);
+            let f_px = (metrics.font_size_px - 1).max(9);
+            if metrics.mode == LayoutMode::SingleLine {
+                let split = (text_left + scale_px(148, metrics.dpi))
+                    .min(text_right - scale_px(82, metrics.dpi))
+                    .max(text_left + 1);
+                text_cmds.push(
+                    cpu_ram.as_str(),
+                    RectPx {
+                        left: text_left,
+                        top: 1,
+                        right: split,
+                        bottom: height - 1,
+                    },
+                    f_px,
+                    true,
+                    mono,
+                    TextAlign::Left,
+                    pal.load_color(snap.cpu_pct),
+                );
+                text_cmds.push(
+                    net.as_str(),
+                    RectPx {
+                        left: (split + scale_px(4, metrics.dpi)).min(text_right),
+                        top: 1,
+                        right: text_right,
+                        bottom: height - 1,
+                    },
+                    f_px,
+                    false,
+                    mono,
+                    TextAlign::Right,
+                    bar_text_primary,
+                );
+            } else {
+                text_cmds.push(
+                    cpu_ram.as_str(),
+                    RectPx {
+                        left: text_left,
+                        top: 1,
+                        right: text_right,
+                        bottom: mid_y,
+                    },
+                    f_px,
+                    true,
+                    mono,
+                    TextAlign::Left,
+                    pal.load_color(snap.cpu_pct),
+                );
+                text_cmds.push(
+                    net.as_str(),
+                    RectPx {
+                        left: text_left,
+                        top: mid_y,
+                        right: text_right,
+                        bottom: height - 1,
+                    },
+                    f_px,
+                    false,
+                    mono,
+                    TextAlign::Left,
+                    bar_text_primary,
+                );
+            }
+        }
+        DisplayMode::ResourceMonitor => {
+            let f_px = (metrics.font_size_px - 1).max(9);
+            let cpu_ram = format_cpu_ram_line(snap.cpu_pct, snap.memory.used_pct);
+            let mut dsk = StackStr::<24>::empty();
+            dsk.push_bytes(b"DSK ");
+            let dp = format_pct(snap.disk.activity_pct);
+            dsk.push_bytes(dp.as_str().as_bytes());
+
+            let up = format_arrow_speed("↑", snap.net_up_bps, units);
+            let down = format_arrow_speed("↓", snap.net_down_bps, units);
+
+            if metrics.mode == LayoutMode::SingleLine {
+                let mut left_all = StackStr::<48>::empty();
+                left_all.push_bytes(cpu_ram.as_str().as_bytes());
+                left_all.push_bytes(b"  ");
+                left_all.push_bytes(dsk.as_str().as_bytes());
+
+                let mut net_all = StackStr::<48>::empty();
+                net_all.push_bytes(up.as_str().as_bytes());
+                net_all.push_bytes(b"  ");
+                net_all.push_bytes(down.as_str().as_bytes());
+
+                let split = (text_left + scale_px(204, metrics.dpi))
+                    .min(text_right - scale_px(150, metrics.dpi))
+                    .max(text_left + 1);
+                text_cmds.push(
+                    left_all.as_str(),
+                    RectPx {
+                        left: text_left,
+                        top: 1,
+                        right: split,
+                        bottom: height - 1,
+                    },
+                    f_px,
+                    true,
+                    mono,
+                    TextAlign::Left,
+                    pal.load_color(snap.cpu_pct),
+                );
+                text_cmds.push(
+                    net_all.as_str(),
+                    RectPx {
+                        left: (split + scale_px(8, metrics.dpi)).min(text_right),
+                        top: 1,
+                        right: text_right,
+                        bottom: height - 1,
+                    },
+                    f_px,
+                    false,
+                    mono,
+                    TextAlign::Right,
+                    bar_text_primary,
+                );
+            } else {
+                // Allocate explicit horizontal budget so "CPU 100%  RAM 100%" never clips.
+                let left_col_right = (text_left + scale_px(132, metrics.dpi))
+                    .min(text_right - scale_px(82, metrics.dpi))
+                    .max(text_left + 1);
+                let right_col_left = (left_col_right + scale_px(8, metrics.dpi)).min(text_right);
+
+                text_cmds.push(
+                    cpu_ram.as_str(),
+                    RectPx {
+                        left: text_left,
+                        top: 1,
+                        right: left_col_right,
+                        bottom: mid_y,
+                    },
+                    f_px,
+                    true,
+                    mono,
+                    TextAlign::Left,
+                    pal.load_color(snap.cpu_pct),
+                );
+                text_cmds.push(
+                    dsk.as_str(),
+                    RectPx {
+                        left: text_left,
+                        top: mid_y,
+                        right: left_col_right,
+                        bottom: height - 1,
+                    },
+                    f_px,
+                    false,
+                    mono,
+                    TextAlign::Left,
+                    bar_text_muted,
+                );
+                text_cmds.push(
+                    up.as_str(),
+                    RectPx {
+                        left: right_col_left,
+                        top: 1,
+                        right: text_right,
+                        bottom: mid_y,
+                    },
+                    f_px,
+                    false,
+                    mono,
+                    TextAlign::Right,
+                    pal.accent_secondary,
+                );
+                text_cmds.push(
+                    down.as_str(),
+                    RectPx {
+                        left: right_col_left,
+                        top: mid_y,
+                        right: text_right,
+                        bottom: height - 1,
+                    },
+                    f_px,
+                    true,
+                    mono,
+                    TextAlign::Right,
+                    bar_text_primary,
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_taskbar_style_visual(
+    canvas: &mut Canvas<'_>,
+    rect: RectPx,
+    dpi: u32,
+    style: StyleTheme,
+    pal: &ThemePalette,
+    snap: &ResourceSnapshot,
+    history: &ResourceHistory,
+    text_cmds: &mut TextCmdList,
+) {
+    let mut cpu_buf = [0.0f32; 48];
+    let mut ram_buf = [0.0f32; 48];
+    let mut dn_buf = [0.0f32; 48];
+    let cpu_n = fill_series(&history.cpu_pct, 100.0, &mut cpu_buf);
+    let ram_n = fill_series(&history.ram_pct, 100.0, &mut ram_buf);
+    let dn_n = fill_net_down_series(history, &mut dn_buf);
+
+    let cpu_s = if cpu_n > 0 {
+        &cpu_buf[..cpu_n]
+    } else {
+        &[snap.cpu_pct / 100.0]
+    };
+    let ram_s = if ram_n > 0 {
+        &ram_buf[..ram_n]
+    } else {
+        &[snap.memory.used_pct / 100.0]
+    };
+    let dn_s = if dn_n > 0 { &dn_buf[..dn_n] } else { &[0.1] };
+
+    match style {
+        // 01. Pulse: 3 mini rolling sparklines (CPU traffic-light, MEM green, NET fixed blue)
+        StyleTheme::Pulse => {
+            let gap = 3;
+            let sw = ((rect.width() - gap * 2) / 3).max(8);
+            let boxes = [
+                (cpu_s, pal.load_color(snap.cpu_pct)),
+                (ram_s, pal.load_color(snap.memory.used_pct)),
+                (dn_s, pal.accent_secondary),
+            ];
+            for (i, (ser, col)) in boxes.iter().enumerate() {
+                let x = rect.left + i as i32 * (sw + gap);
+                let r = RectPx {
+                    left: x,
+                    top: rect.top + 1,
+                    right: (x + sw).min(rect.right),
+                    bottom: rect.bottom - 1,
+                };
+                canvas.fill_rounded_rect(r, 2.0, pal.card_bg);
+                canvas.draw_sparkline(r, ser, *col, 95);
+            }
+        }
+        // 02. Rings: 3 donut rings — CPU, MEM, and concentric Down/Up Network rings
+        StyleTheme::Rings => {
+            let cy = (rect.top + rect.bottom) as f32 * 0.5;
+            let step = rect.width() as f32 / 3.0;
+            let r = (step * 0.40)
+                .min(rect.height() as f32 * 0.40)
+                .clamp(5.0, 10.0);
+            let cx1 = rect.left as f32 + step * 0.5;
+            let cx2 = rect.left as f32 + step * 1.5;
+            let cx3 = rect.left as f32 + step * 2.5;
+
+            canvas.draw_arc(cx1, cy, r, 2.2, 0.0, 360.0, pal.track_bg);
+            canvas.draw_arc(
+                cx1,
+                cy,
+                r,
+                2.2,
+                0.0,
+                (snap.cpu_pct / 100.0) * 360.0,
+                pal.load_color(snap.cpu_pct),
+            );
+            canvas.draw_arc(cx2, cy, r, 2.2, 0.0, 360.0, pal.track_bg);
+            canvas.draw_arc(
+                cx2,
+                cy,
+                r,
+                2.2,
+                0.0,
+                (snap.memory.used_pct / 100.0) * 360.0,
+                pal.load_color(snap.memory.used_pct),
+            );
+            // Concentric network ring: outer = down, inner = up
+            let dn_frac = history.net_down_norm(history.net_down_bps.len().saturating_sub(1));
+            let up_frac = history.net_up_norm(history.net_up_bps.len().saturating_sub(1));
+            canvas.draw_arc(cx3, cy, r, 2.0, 0.0, 360.0, pal.track_bg);
+            canvas.draw_arc(
+                cx3,
+                cy,
+                r,
+                2.0,
+                0.0,
+                dn_frac.max(0.12) * 360.0,
+                pal.accent_secondary,
+            );
+            canvas.draw_arc(
+                cx3,
+                cy,
+                (r - 3.2).max(2.0),
+                1.8,
+                0.0,
+                up_frac.max(0.10) * 360.0,
+                pal.accent_primary,
+            );
+        }
+        // 03. Gauge: 3 instrument-cluster 180-deg semicircle gauges with white needles
+        StyleTheme::Gauge => {
+            let step = rect.width() as f32 / 3.0;
+            let cy = rect.bottom as f32 - 3.0;
+            let r = (step * 0.44)
+                .min(rect.height() as f32 * 0.72)
+                .clamp(5.0, 11.0);
+            let vals = [
+                (snap.cpu_pct, pal.load_color(snap.cpu_pct)),
+                (snap.memory.used_pct, pal.load_color(snap.memory.used_pct)),
+                (snap.disk.activity_pct, pal.accent_secondary),
+            ];
+            for (i, (pct, col)) in vals.iter().enumerate() {
+                let cx = rect.left as f32 + step * (i as f32 + 0.5);
+                canvas.draw_arc(cx, cy, r, 2.4, 270.0, 180.0, pal.track_bg);
+                let sweep = (*pct / 100.0) * 180.0;
+                canvas.draw_arc(cx, cy, r, 2.4, 270.0, sweep, *col);
+                let rad = (180.0 + sweep).to_radians();
+                canvas.draw_line(
+                    cx,
+                    cy,
+                    cx + (r - 1.5) * rad.cos(),
+                    cy + (r - 1.5) * rad.sin(),
+                    1.3,
+                    Rgba::rgb(255, 255, 255),
+                );
+                canvas.fill_circle(cx, cy, 1.5, Rgba::rgb(255, 255, 255));
+            }
+        }
+        // 04. Terminal: 3 horizontal block-bar strips
+        StyleTheme::Terminal => {
+            let row_h = ((rect.height() - 4) / 3).max(3);
+            let vals = [
+                snap.cpu_pct / 100.0,
+                snap.memory.used_pct / 100.0,
+                snap.disk.activity_pct / 100.0,
+            ];
+            for (i, v) in vals.iter().enumerate() {
+                let top = rect.top + i as i32 * (row_h + 2);
+                let r = RectPx {
+                    left: rect.left,
+                    top,
+                    right: rect.right,
+                    bottom: (top + row_h).min(rect.bottom),
+                };
+                canvas.draw_led_bar_horizontal(r, *v, 6, pal);
+            }
+        }
+        // 05. Liquid Glass: 3 rounded square wavy-liquid tanks (CPU, MEM, NET)
+        StyleTheme::LiquidGlass => {
+            let gap = 3;
+            let tw = ((rect.width() - gap * 2) / 3).max(8);
+            let dn_frac = history.net_down_norm(history.net_down_bps.len().saturating_sub(1));
+            let tanks = [
+                (snap.cpu_pct / 100.0, pal.load_color(snap.cpu_pct), 0.4f32),
+                (
+                    snap.memory.used_pct / 100.0,
+                    pal.load_color(snap.memory.used_pct),
+                    1.7f32,
+                ),
+                (dn_frac.max(0.18), pal.accent_primary, 3.0f32),
+            ];
+            for (i, (lv, col, phase)) in tanks.iter().enumerate() {
+                let x = rect.left + i as i32 * (tw + gap);
+                let r = RectPx {
+                    left: x,
+                    top: rect.top + 1,
+                    right: (x + tw).min(rect.right),
+                    bottom: rect.bottom - 1,
+                };
+                canvas.draw_liquid_tank(r, *lv, *col, col.with_alpha(180), *phase);
+            }
+        }
+        // 06. Heat Map: 4x4 cold-blue-to-hot-red mini grid + 2 vertical time strips
+        StyleTheme::HeatMap => {
+            let grid_w = rect.height().min(rect.width() / 2);
+            let g_gap = 1;
+            let cell = ((grid_w - g_gap * 3) / 4).max(2);
+            for idx in 0..16usize {
+                let c = (idx % 4) as i32;
+                let r = (idx / 4) as i32;
+                let v = sample_series(cpu_s, idx as f32 / 15.0);
+                let cr = RectPx {
+                    left: rect.left + c * (cell + g_gap),
+                    top: rect.top + r * (cell + g_gap),
+                    right: rect.left + c * (cell + g_gap) + cell,
+                    bottom: rect.top + r * (cell + g_gap) + cell,
+                };
+                canvas.fill_rounded_rect(cr, 1.0, ThemePalette::heatmap_ramp(v));
+            }
+            // Right half: 2 compact time-strip bars (MEM top, NET bottom)
+            let strip_l = rect.left + grid_w + 4;
+            let strip_r = rect.right;
+            let mid_y = i32::midpoint(rect.top, rect.bottom);
+            let cols = 7;
+            let cw = ((strip_r - strip_l - (cols - 1)) / cols).max(2);
+            for c in 0..cols {
+                let f = c as f32 / (cols - 1).max(1) as f32;
+                let x = strip_l + c * (cw + 1);
+                canvas.fill_rounded_rect(
+                    RectPx {
+                        left: x,
+                        top: rect.top + 2,
+                        right: (x + cw).min(strip_r),
+                        bottom: mid_y - 1,
+                    },
+                    0.8,
+                    ThemePalette::heatmap_ramp(sample_series(ram_s, f)),
+                );
+                canvas.fill_rounded_rect(
+                    RectPx {
+                        left: x,
+                        top: mid_y + 2,
+                        right: (x + cw).min(strip_r),
+                        bottom: rect.bottom - 2,
+                    },
+                    0.8,
+                    ThemePalette::heatmap_ramp(sample_series(dn_s, f)),
+                );
+            }
+        }
+        // 07. Bento: 3 solid colored rounded number tiles (CPU, RAM, Net Ubuntu-orange)
+        StyleTheme::Bento => {
+            let gap = 3;
+            let bw = ((rect.width() - gap * 2) / 3).max(14);
+            let cpu_i = format_int(snap.cpu_pct);
+            let ram_i = format_int(snap.memory.used_pct);
+            let dsk_i = format_int(snap.disk.activity_pct);
+            let f_px = scale_px(10, dpi).max(9);
+            let tiles = [
+                (cpu_i.as_str(), pal.load_color(snap.cpu_pct)),
+                (ram_i.as_str(), pal.load_color(snap.memory.used_pct)),
+                (dsk_i.as_str(), pal.accent_secondary),
+            ];
+            for (i, (num, col)) in tiles.iter().enumerate() {
+                let x = rect.left + i as i32 * (bw + gap);
+                let r = RectPx {
+                    left: x,
+                    top: rect.top + 1,
+                    right: (x + bw).min(rect.right),
+                    bottom: rect.bottom - 1,
+                };
+                canvas.fill_rounded_rect(r, 4.0, *col);
+                text_cmds.push(
+                    num,
+                    r,
+                    f_px,
+                    true,
+                    false,
+                    TextAlign::Center,
+                    Rgba::rgb(255, 255, 255),
+                );
+            }
+        }
+        // 08. Stacked Area: 3 outlined square mini stacked-area charts (alert = border outline!)
+        StyleTheme::StackedArea => {
+            let mut u_buf = [0.0f32; 48];
+            let mut s_buf = [0.0f32; 48];
+            let mut d_buf = [0.0f32; 48];
+            let un = fill_series(&history.cpu_user_pct, 100.0, &mut u_buf);
+            let sn = fill_series(&history.cpu_sys_pct, 100.0, &mut s_buf);
+            let dn = fill_series(&history.disk_pct, 100.0, &mut d_buf);
+            let us = if un > 0 { &u_buf[..un] } else { &[0.2] };
+            let ss = if sn > 0 { &s_buf[..sn] } else { &[0.1] };
+            let ds = if dn > 0 { &d_buf[..dn] } else { &[0.05] };
+
+            let gap = 3;
+            let sw = ((rect.width() - gap * 2) / 3).max(10);
+            let r0 = RectPx {
+                left: rect.left,
+                top: rect.top + 1,
+                right: rect.left + sw,
+                bottom: rect.bottom - 1,
+            };
+            canvas.fill_rounded_rect(r0, 3.0, pal.card_bg);
+            canvas.draw_stacked_3layer(
+                r0,
+                us,
+                ss,
+                ds,
+                pal.accent_primary,
+                pal.accent_secondary,
+                pal.accent_tertiary,
+            );
+            canvas.stroke_rounded_rect(r0, 3.0, 1.3, pal.load_color(snap.cpu_pct));
+
+            let r1 = RectPx {
+                left: rect.left + sw + gap,
+                top: rect.top + 1,
+                right: rect.left + sw * 2 + gap,
+                bottom: rect.bottom - 1,
+            };
+            canvas.fill_rounded_rect(r1, 3.0, pal.card_bg);
+            canvas.draw_sparkline(r1, ram_s, pal.accent_quaternary, 150);
+            canvas.stroke_rounded_rect(r1, 3.0, 1.3, pal.load_color(snap.memory.used_pct));
+
+            let r2 = RectPx {
+                left: rect.left + (sw + gap) * 2,
+                top: rect.top + 1,
+                right: rect.right,
+                bottom: rect.bottom - 1,
+            };
+            canvas.fill_rounded_rect(r2, 3.0, pal.card_bg);
+            canvas.draw_sparkline(r2, dn_s, pal.accent_primary, 150);
+            canvas.stroke_rounded_rect(r2, 3.0, 1.3, pal.accent_quaternary);
+        }
+        // 09. LED Meter: 3 vertical segmented stereo LED columns climbing green -> amber -> red
+        StyleTheme::LedMeter => {
+            let cols = 4;
+            let gap = 2;
+            let cw = ((rect.width() - gap * (cols - 1)) / cols).max(4);
+            let levels = [
+                (snap.cpu_pct / 100.0, history.cpu_pct.max_value() / 100.0),
+                (
+                    snap.memory.used_pct / 100.0,
+                    history.ram_pct.max_value() / 100.0,
+                ),
+                (
+                    snap.disk.activity_pct / 100.0,
+                    history.disk_pct.max_value() / 100.0,
+                ),
+                (
+                    history.net_down_norm(history.net_down_bps.len().saturating_sub(1)),
+                    1.0,
+                ),
+            ];
+            for (i, (lv, pk)) in levels.iter().enumerate() {
+                let x = rect.left + i as i32 * (cw + gap);
+                let col_rect = RectPx {
+                    left: x,
+                    top: rect.top,
+                    right: (x + cw).min(rect.right),
+                    bottom: rect.bottom,
+                };
+                canvas.draw_led_bar_vertical(col_rect, *lv, *pk, 6, pal);
+            }
+        }
+        // 10. Orbit: Single combined concentric 270-deg open-ring glyph (CPU outer, MEM mid, NET inner)
+        StyleTheme::Orbit => {
+            let cx = (rect.left + rect.right) as f32 * 0.5;
+            let cy = (rect.top + rect.bottom) as f32 * 0.5;
+            let r_outer = (rect.width().min(rect.height()) as f32 * 0.46).clamp(7.0, 14.0);
+            let r_mid = (r_outer - 3.6).max(4.0);
+            let r_in = (r_mid - 3.6).max(2.0);
+            let dn_frac = history.net_down_norm(history.net_down_bps.len().saturating_sub(1));
+
+            // 270-deg open rings starting at 225 deg (bottom-left) sweeping clockwise to 135 deg
+            canvas.draw_arc(cx, cy, r_outer, 2.3, 225.0, 270.0, pal.track_bg);
+            canvas.draw_arc(
+                cx,
+                cy,
+                r_outer,
+                2.3,
+                225.0,
+                (snap.cpu_pct / 100.0) * 270.0,
+                pal.load_color(snap.cpu_pct),
+            );
+            canvas.draw_arc(cx, cy, r_mid, 2.3, 225.0, 270.0, pal.track_bg);
+            canvas.draw_arc(
+                cx,
+                cy,
+                r_mid,
+                2.3,
+                225.0,
+                (snap.memory.used_pct / 100.0) * 270.0,
+                pal.accent_secondary,
+            );
+            canvas.draw_arc(cx, cy, r_in, 2.1, 225.0, 270.0, pal.track_bg);
+            canvas.draw_arc(
+                cx,
+                cy,
+                r_in,
+                2.1,
+                225.0,
+                dn_frac.max(0.12) * 270.0,
+                pal.accent_tertiary,
+            );
+        }
+        StyleTheme::Classic => {}
+    }
+}
+
+/// Renders the click-to-open Resource Monitor Flyout Panel in the exact active Figma style.
+#[allow(clippy::too_many_arguments)]
+pub fn render_resource_flyout(
+    pixels: &mut [u32],
+    width: i32,
+    height: i32,
+    dpi: u32,
+    style: StyleTheme,
+    system_light_taskbar: bool,
+    units: UnitMode,
+    snap: &ResourceSnapshot,
+    history: &ResourceHistory,
+    text_cmds: &mut TextCmdList,
+) {
+    text_cmds.clear();
+    let pal = style.palette(system_light_taskbar);
+    let mut canvas = Canvas::new(pixels, width, height);
+    canvas.clear(Rgba::new(0, 0, 0, 0));
+
+    let s = |dip: i32| scale_px(dip, dpi);
+    let mono = style.uses_monospace();
+    let radius = pal.flyout_radius_dip * (dpi as f32 / 96.0);
+
+    let outer = RectPx {
+        left: 1,
+        top: 1,
+        right: width - 1,
+        bottom: height - 1,
+    };
+    canvas.fill_rounded_rect(outer, radius, pal.flyout_bg);
+    canvas.stroke_rounded_rect(outer, radius, 1.2, pal.border);
+
+    let pad = s(14);
+    let header_title = match style {
+        StyleTheme::Rings => "System",
+        StyleTheme::Gauge => "Performance",
+        StyleTheme::Terminal => "$ netspeedbar --details",
+        StyleTheme::LiquidGlass => "Resources",
+        StyleTheme::HeatMap => "Heat map",
+        StyleTheme::StackedArea => "CPU usage",
+        StyleTheme::LedMeter => "Levels",
+        StyleTheme::Orbit => "Overview",
+        StyleTheme::Pulse | StyleTheme::Bento | StyleTheme::Classic => "Resource Monitor",
+    };
+    let header_sub = match style {
+        StyleTheme::Rings => "Updated every 1 s",
+        StyleTheme::StackedArea => "last 48 s",
+        StyleTheme::LedMeter => "peak hold",
+        _ => style.display_name(),
+    };
+
+    text_cmds.push(
+        header_title,
+        RectPx {
+            left: pad,
+            top: s(10),
+            right: width - s(112),
+            bottom: s(34),
+        },
+        s(13),
+        true,
+        mono,
+        TextAlign::Left,
+        if style == StyleTheme::Terminal {
+            pal.accent_primary
+        } else {
+            pal.text_primary
+        },
+    );
+
+    if style != StyleTheme::Terminal {
+        text_cmds.push(
+            header_sub,
+            RectPx {
+                left: width - pad - s(106),
+                top: s(12),
+                right: width - pad,
+                bottom: s(32),
+            },
+            s(10),
+            false,
+            mono,
+            TextAlign::Right,
+            pal.text_muted,
+        );
+    }
+
+    let body = RectPx {
+        left: pad,
+        top: s(40),
+        right: width - pad,
+        bottom: height - pad,
+    };
+
+    let mut cpu_buf = [0.0f32; 48];
+    let mut cpu_u_buf = [0.0f32; 48];
+    let mut cpu_s_buf = [0.0f32; 48];
+    let mut ram_buf = [0.0f32; 48];
+    let mut dsk_buf = [0.0f32; 48];
+    let mut dn_buf = [0.0f32; 48];
+    let mut up_buf = [0.0f32; 48];
+    let cpu_n = fill_series(&history.cpu_pct, 100.0, &mut cpu_buf);
+    let cpu_un = fill_series(&history.cpu_user_pct, 100.0, &mut cpu_u_buf);
+    let cpu_sn = fill_series(&history.cpu_sys_pct, 100.0, &mut cpu_s_buf);
+    let ram_n = fill_series(&history.ram_pct, 100.0, &mut ram_buf);
+    let dsk_n = fill_series(&history.disk_pct, 100.0, &mut dsk_buf);
+    let dn_n = fill_net_down_series(history, &mut dn_buf);
+    let up_n = fill_net_up_series(history, &mut up_buf);
+
+    let cpu_s = if cpu_n > 0 {
+        &cpu_buf[..cpu_n]
+    } else {
+        &[snap.cpu_pct / 100.0]
+    };
+    let cpu_us = if cpu_un > 0 {
+        &cpu_u_buf[..cpu_un]
+    } else {
+        &[snap.cpu_user_pct / 100.0]
+    };
+    let cpu_ss = if cpu_sn > 0 {
+        &cpu_s_buf[..cpu_sn]
+    } else {
+        &[snap.cpu_system_pct / 100.0]
+    };
+    let ram_s = if ram_n > 0 {
+        &ram_buf[..ram_n]
+    } else {
+        &[snap.memory.used_pct / 100.0]
+    };
+    let dsk_s = if dsk_n > 0 {
+        &dsk_buf[..dsk_n]
+    } else {
+        &[snap.disk.activity_pct / 100.0]
+    };
+    let dn_s = if dn_n > 0 { &dn_buf[..dn_n] } else { &[0.0] };
+    let up_s = if up_n > 0 { &up_buf[..up_n] } else { &[0.0] };
+
+    match style {
+        StyleTheme::Rings => {
+            draw_flyout_rings(&mut canvas, body, dpi, &pal, units, snap, text_cmds);
+        }
+        StyleTheme::Gauge => {
+            draw_flyout_gauge(&mut canvas, body, dpi, &pal, units, snap, text_cmds);
+        }
+        StyleTheme::Terminal => {
+            draw_flyout_terminal(&mut canvas, body, dpi, &pal, units, snap, text_cmds);
+        }
+        StyleTheme::LiquidGlass => draw_flyout_liquid_glass(
+            &mut canvas,
+            body,
+            dpi,
+            &pal,
+            units,
+            snap,
+            dn_s,
+            up_s,
+            text_cmds,
+        ),
+        StyleTheme::HeatMap => draw_flyout_heatmap(
+            &mut canvas,
+            body,
+            dpi,
+            &pal,
+            snap,
+            cpu_s,
+            ram_s,
+            dn_s,
+            dsk_s,
+            text_cmds,
+        ),
+        StyleTheme::Bento => draw_flyout_bento(
+            &mut canvas,
+            body,
+            dpi,
+            &pal,
+            units,
+            snap,
+            cpu_s,
+            dn_s,
+            text_cmds,
+        ),
+        StyleTheme::StackedArea => draw_flyout_stacked_area(
+            &mut canvas,
+            body,
+            dpi,
+            &pal,
+            units,
+            snap,
+            cpu_us,
+            cpu_ss,
+            ram_s,
+            dn_s,
+            dsk_s,
+            text_cmds,
+        ),
+        StyleTheme::LedMeter => draw_flyout_led_meter(
+            &mut canvas,
+            body,
+            dpi,
+            &pal,
+            units,
+            snap,
+            cpu_s,
+            history,
+            text_cmds,
+        ),
+        StyleTheme::Orbit => draw_flyout_orbit(
+            &mut canvas,
+            body,
+            dpi,
+            &pal,
+            units,
+            snap,
+            cpu_s,
+            ram_s,
+            dn_s,
+            text_cmds,
+        ),
+        StyleTheme::Pulse | StyleTheme::Classic => draw_flyout_pulse(
+            &mut canvas,
+            body,
+            dpi,
+            &pal,
+            units,
+            snap,
+            cpu_s,
+            ram_s,
+            dn_s,
+            dsk_s,
+            text_cmds,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_flyout_pulse(
+    canvas: &mut Canvas<'_>,
+    body: RectPx,
+    dpi: u32,
+    pal: &ThemePalette,
+    units: UnitMode,
+    snap: &ResourceSnapshot,
+    cpu_s: &[f32],
+    ram_s: &[f32],
+    dn_s: &[f32],
+    dsk_s: &[f32],
+    text: &mut TextCmdList,
+) {
+    let s = |dip: i32| scale_px(dip, dpi);
+    let hero_h = s(134);
+    let hero = RectPx {
+        left: body.left,
+        top: body.top,
+        right: body.right,
+        bottom: body.top + hero_h,
+    };
+    canvas.fill_rounded_rect(hero, s(10) as f32, pal.card_bg);
+    canvas.stroke_rounded_rect(hero, s(10) as f32, 1.0, pal.border);
+
+    text.push(
+        "CPU",
+        RectPx {
+            left: hero.left + s(12),
+            top: hero.top + s(6),
+            right: hero.left + s(80),
+            bottom: hero.top + s(20),
+        },
+        s(9),
+        true,
+        false,
+        TextAlign::Left,
+        pal.text_muted,
+    );
+    let cpu_pct_s = format_pct(snap.cpu_pct);
+    text.push(
+        cpu_pct_s.as_str(),
+        RectPx {
+            left: hero.left + s(12),
+            top: hero.top + s(18),
+            right: hero.left + s(120),
+            bottom: hero.top + s(50),
+        },
+        s(26),
+        true,
+        false,
+        TextAlign::Left,
+        pal.text_primary,
+    );
+
+    let chart_r = RectPx {
+        left: hero.left + s(10),
+        top: hero.top + s(56),
+        right: hero.right - s(10),
+        bottom: hero.bottom - s(10),
+    };
+    canvas.draw_dashed_hline(chart_r.left, chart_r.right, chart_r.top + 1, pal.border);
+    canvas.draw_dashed_hline(
+        chart_r.left,
+        chart_r.right,
+        i32::midpoint(chart_r.top, chart_r.bottom),
+        pal.border,
+    );
+    canvas.draw_sparkline(chart_r, cpu_s, pal.load_color(snap.cpu_pct), 110);
+
+    let row_gap = s(8);
+    let rows_top = hero.bottom + s(10);
+    let row_h = ((body.bottom - rows_top - row_gap * 2) / 3).max(s(50));
+
+    let ram_sub = format_gb_pair(snap.memory.used_bytes, snap.memory.total_bytes);
+    let ram_val = format_pct(snap.memory.used_pct);
+    draw_spark_row(
+        canvas,
+        RectPx {
+            left: body.left,
+            top: rows_top,
+            right: body.right,
+            bottom: rows_top + row_h,
+        },
+        dpi,
+        pal,
+        "MEMORY",
+        ram_sub.as_str(),
+        ram_val.as_str(),
+        ram_s,
+        pal.load_color(snap.memory.used_pct),
+        text,
+    );
+
+    let dn = format_arrow_speed("↓", snap.net_down_bps, units);
+    let up = format_arrow_speed("↑", snap.net_up_bps, units);
+    draw_spark_row(
+        canvas,
+        RectPx {
+            left: body.left,
+            top: rows_top + row_h + row_gap,
+            right: body.right,
+            bottom: rows_top + row_h * 2 + row_gap,
+        },
+        dpi,
+        pal,
+        "NETWORK",
+        dn.as_str(),
+        up.as_str(),
+        dn_s,
+        pal.accent_secondary, // Fixed blue so Net never reads as alert
+        text,
+    );
+
+    let dsk_val = format_pct(snap.disk.activity_pct);
+    let dsk_sub = format_gb_pair(snap.disk.volume_used_bytes, snap.disk.volume_total_bytes);
+    draw_spark_row(
+        canvas,
+        RectPx {
+            left: body.left,
+            top: rows_top + (row_h + row_gap) * 2,
+            right: body.right,
+            bottom: body.bottom,
+        },
+        dpi,
+        pal,
+        "DISK",
+        dsk_val.as_str(),
+        dsk_sub.as_str(),
+        dsk_s,
+        pal.load_color(snap.disk.activity_pct),
+        text,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_spark_row(
+    canvas: &mut Canvas<'_>,
+    rect: RectPx,
+    dpi: u32,
+    pal: &ThemePalette,
+    label: &str,
+    primary: &str,
+    secondary: &str,
+    series: &[f32],
+    accent: Rgba,
+    text: &mut TextCmdList,
+) {
+    let s = |dip: i32| scale_px(dip, dpi);
+    canvas.fill_rounded_rect(rect, s(8) as f32, pal.card_bg);
+    canvas.stroke_rounded_rect(rect, s(8) as f32, 1.0, pal.border);
+
+    let mid_x = rect.left + (rect.width() * 56) / 100;
+    text.push(
+        label,
+        RectPx {
+            left: rect.left + s(10),
+            top: rect.top + s(4),
+            right: mid_x,
+            bottom: rect.top + s(18),
+        },
+        s(9),
+        true,
+        false,
+        TextAlign::Left,
+        pal.text_muted,
+    );
+    text.push(
+        primary,
+        RectPx {
+            left: rect.left + s(10),
+            top: rect.top + s(18),
+            right: mid_x,
+            bottom: rect.top + s(36),
+        },
+        s(12),
+        true,
+        false,
+        TextAlign::Left,
+        pal.text_primary,
+    );
+    text.push(
+        secondary,
+        RectPx {
+            left: rect.left + s(10),
+            top: rect.top + s(35),
+            right: mid_x,
+            bottom: rect.bottom - s(3),
+        },
+        s(10),
+        false,
+        false,
+        TextAlign::Left,
+        pal.text_muted,
+    );
+
+    let spark = RectPx {
+        left: mid_x + s(6),
+        top: rect.top + s(12),
+        right: rect.right - s(10),
+        bottom: rect.bottom - s(10),
+    };
+    canvas.draw_sparkline(spark, series, accent, 85);
+}
+
+fn draw_flyout_rings(
+    canvas: &mut Canvas<'_>,
+    body: RectPx,
+    dpi: u32,
+    pal: &ThemePalette,
+    units: UnitMode,
+    snap: &ResourceSnapshot,
+    text: &mut TextCmdList,
+) {
+    let s = |dip: i32| scale_px(dip, dpi);
+    let gap = s(10);
+    let cw = (body.width() - gap) / 2;
+    let ch = (body.height() - gap - s(42)) / 2;
+
+    let net_pct = ((snap.net_down_bps / 12_500_000.0) * 100.0).clamp(0.0, 100.0) as f32;
+    let items = [
+        ("CPU", snap.cpu_pct, pal.load_color(snap.cpu_pct)),
+        (
+            "MEMORY",
+            snap.memory.used_pct,
+            pal.load_color(snap.memory.used_pct),
+        ),
+        (
+            "DISK",
+            snap.disk.activity_pct,
+            pal.load_color(snap.disk.activity_pct),
+        ),
+        ("NETWORK", net_pct, pal.accent_secondary),
+    ];
+
+    for (idx, (label, pct, col)) in items.iter().enumerate() {
+        let col_i = (idx % 2) as i32;
+        let row_i = (idx / 2) as i32;
+        let card = RectPx {
+            left: body.left + col_i * (cw + gap),
+            top: body.top + row_i * (ch + gap),
+            right: body.left + col_i * (cw + gap) + cw,
+            bottom: body.top + row_i * (ch + gap) + ch,
+        };
+        canvas.fill_rounded_rect(card, s(12) as f32, pal.card_bg);
+        canvas.stroke_rounded_rect(card, s(12) as f32, 1.0, pal.border);
+
+        let cx = (card.left + card.right) as f32 * 0.5;
+        let cy = card.top as f32 + ch as f32 * 0.44;
+        let r = (cw.min(ch) as f32 * 0.31).max(18.0);
+        let thick = (r * 0.24).clamp(5.0, 9.0);
+        canvas.draw_arc(cx, cy, r, thick, 0.0, 360.0, pal.track_bg);
+        canvas.draw_arc(cx, cy, r, thick, 0.0, (*pct / 100.0) * 360.0, *col);
+
+        let p_str = format_pct(*pct);
+        text.push(
+            p_str.as_str(),
+            RectPx {
+                left: card.left,
+                top: (cy - s(11) as f32) as i32,
+                right: card.right,
+                bottom: (cy + s(12) as f32) as i32,
+            },
+            s(16),
+            true,
+            false,
+            TextAlign::Center,
+            pal.text_primary,
+        );
+        text.push(
+            label,
+            RectPx {
+                left: card.left,
+                top: card.bottom - s(24),
+                right: card.right,
+                bottom: card.bottom - s(6),
+            },
+            s(10),
+            true,
+            false,
+            TextAlign::Center,
+            pal.text_muted,
+        );
+    }
+
+    draw_net_footer(canvas, body, dpi, pal, units, snap, text, false);
+}
+
+fn draw_flyout_gauge(
+    canvas: &mut Canvas<'_>,
+    body: RectPx,
+    dpi: u32,
+    pal: &ThemePalette,
+    units: UnitMode,
+    snap: &ResourceSnapshot,
+    text: &mut TextCmdList,
+) {
+    let s = |dip: i32| scale_px(dip, dpi);
+    let top_h = s(128);
+    let top_card = RectPx {
+        left: body.left,
+        top: body.top,
+        right: body.right,
+        bottom: body.top + top_h,
+    };
+    canvas.fill_rounded_rect(top_card, s(10) as f32, pal.card_bg);
+    canvas.stroke_rounded_rect(top_card, s(10) as f32, 1.0, pal.border);
+
+    let gw = top_card.width() / 3;
+    let gauges = [
+        ("CPU", snap.cpu_pct, pal.load_color(snap.cpu_pct)),
+        (
+            "RAM",
+            snap.memory.used_pct,
+            pal.load_color(snap.memory.used_pct),
+        ),
+        (
+            "DISK",
+            snap.disk.activity_pct,
+            pal.load_color(snap.disk.activity_pct),
+        ),
+    ];
+
+    for (i, (label, pct, col)) in gauges.iter().enumerate() {
+        let gx0 = top_card.left + i as i32 * gw;
+        let cx = gx0 as f32 + gw as f32 * 0.5;
+        let cy = top_card.top as f32 + s(68) as f32;
+        let r = (gw as f32 * 0.36).clamp(18.0, 36.0);
+        canvas.draw_arc(cx, cy, r, 7.0, 270.0, 180.0, pal.track_bg);
+        let sweep = (*pct / 100.0) * 180.0;
+        canvas.draw_arc(cx, cy, r, 7.0, 270.0, sweep, *col);
+
+        let rad = (180.0 + sweep).to_radians();
+        canvas.draw_line(
+            cx,
+            cy,
+            cx + (r - 4.0) * rad.cos(),
+            cy + (r - 4.0) * rad.sin(),
+            2.4,
+            Rgba::rgb(255, 255, 255),
+        );
+        canvas.fill_circle(cx, cy, 4.0, Rgba::rgb(255, 255, 255));
+
+        let p_str = format_pct(*pct);
+        text.push(
+            p_str.as_str(),
+            RectPx {
+                left: gx0,
+                top: top_card.top + s(78),
+                right: gx0 + gw,
+                bottom: top_card.top + s(98),
+            },
+            s(14),
+            true,
+            false,
+            TextAlign::Center,
+            pal.text_primary,
+        );
+        text.push(
+            label,
+            RectPx {
+                left: gx0,
+                top: top_card.top + s(98),
+                right: gx0 + gw,
+                bottom: top_card.bottom - s(6),
+            },
+            s(10),
+            true,
+            false,
+            TextAlign::Center,
+            pal.text_muted,
+        );
+    }
+
+    let bars_card = RectPx {
+        left: body.left,
+        top: top_card.bottom + s(10),
+        right: body.right,
+        bottom: body.bottom,
+    };
+    canvas.fill_rounded_rect(bars_card, s(10) as f32, pal.card_bg);
+    canvas.stroke_rounded_rect(bars_card, s(10) as f32, 1.0, pal.border);
+
+    let ram_lbl = format_gb_pair(snap.memory.used_bytes, snap.memory.total_bytes);
+    let vol_lbl = format_gb_pair(snap.disk.volume_used_bytes, snap.disk.volume_total_bytes);
+    let dsk_lbl = format_pct(snap.disk.activity_pct);
+    let dn_lbl = format_arrow_speed("↓", snap.net_down_bps, units);
+    let rows = [
+        (
+            "MEMORY",
+            ram_lbl.as_str(),
+            snap.memory.used_pct / 100.0,
+            pal.load_color(snap.memory.used_pct),
+        ),
+        (
+            "VOLUME C:",
+            vol_lbl.as_str(),
+            snap.disk.volume_used_pct / 100.0,
+            pal.accent_primary,
+        ),
+        (
+            "DISK BUSY",
+            dsk_lbl.as_str(),
+            snap.disk.activity_pct / 100.0,
+            pal.load_color(snap.disk.activity_pct),
+        ),
+        (
+            "NETWORK",
+            dn_lbl.as_str(),
+            (snap.net_down_bps / 12_500_000.0).clamp(0.0, 1.0) as f32,
+            pal.accent_secondary,
+        ),
+    ];
+    let rh = (bars_card.height() - s(16)) / 4;
+    for (i, (name, val, frac, col)) in rows.iter().enumerate() {
+        let ry = bars_card.top + s(8) + i as i32 * rh;
+        text.push(
+            name,
+            RectPx {
+                left: bars_card.left + s(12),
+                top: ry,
+                right: bars_card.left + s(120),
+                bottom: ry + s(16),
+            },
+            s(10),
+            true,
+            false,
+            TextAlign::Left,
+            pal.text_muted,
+        );
+        text.push(
+            val,
+            RectPx {
+                left: bars_card.left + s(120),
+                top: ry,
+                right: bars_card.right - s(12),
+                bottom: ry + s(16),
+            },
+            s(10),
+            true,
+            false,
+            TextAlign::Right,
+            pal.text_primary,
+        );
+        let track = RectPx {
+            left: bars_card.left + s(12),
+            top: ry + s(20),
+            right: bars_card.right - s(12),
+            bottom: ry + s(27),
+        };
+        canvas.fill_rounded_rect(track, 3.5, pal.track_bg);
+        let fw = ((track.width() as f32 * frac.clamp(0.03, 1.0)).round() as i32).max(5);
+        canvas.fill_rounded_rect(
+            RectPx {
+                left: track.left,
+                top: track.top,
+                right: (track.left + fw).min(track.right),
+                bottom: track.bottom,
+            },
+            3.5,
+            *col,
+        );
+    }
+}
+
+fn draw_flyout_terminal(
+    canvas: &mut Canvas<'_>,
+    body: RectPx,
+    dpi: u32,
+    pal: &ThemePalette,
+    units: UnitMode,
+    snap: &ResourceSnapshot,
+    text: &mut TextCmdList,
+) {
+    let s = |dip: i32| scale_px(dip, dpi);
+    canvas.fill_rounded_rect(body, s(3) as f32, pal.card_bg);
+    canvas.stroke_rounded_rect(body, s(3) as f32, 1.0, pal.border);
+
+    let rows = [
+        ("cpu ", snap.cpu_pct / 100.0, format_pct(snap.cpu_pct)),
+        (
+            "user",
+            snap.cpu_user_pct / 100.0,
+            format_pct(snap.cpu_user_pct),
+        ),
+        (
+            "sys ",
+            snap.cpu_system_pct / 100.0,
+            format_pct(snap.cpu_system_pct),
+        ),
+        (
+            "mem ",
+            snap.memory.used_pct / 100.0,
+            format_pct(snap.memory.used_pct),
+        ),
+        (
+            "disk",
+            snap.disk.activity_pct / 100.0,
+            format_pct(snap.disk.activity_pct),
+        ),
+    ];
+
+    let row_h = s(34);
+    for (i, (lbl, frac, pct_s)) in rows.iter().enumerate() {
+        let y = body.top + s(10) + i as i32 * row_h;
+        text.push(
+            lbl,
+            RectPx {
+                left: body.left + s(12),
+                top: y,
+                right: body.left + s(56),
+                bottom: y + s(18),
+            },
+            s(11),
+            false,
+            true,
+            TextAlign::Left,
+            pal.text_muted,
+        );
+        let bar_r = RectPx {
+            left: body.left + s(58),
+            top: y + s(2),
+            right: body.right - s(56),
+            bottom: y + s(16),
+        };
+        canvas.fill_rounded_rect(bar_r, 1.0, pal.track_bg);
+        let fill_w = ((bar_r.width() as f32 * frac.clamp(0.02, 1.0)).round() as i32).max(4);
+        canvas.fill_rounded_rect(
+            RectPx {
+                left: bar_r.left,
+                top: bar_r.top,
+                right: (bar_r.left + fill_w).min(bar_r.right),
+                bottom: bar_r.bottom,
+            },
+            1.0,
+            pal.load_color(*frac * 100.0),
+        );
+        text.push(
+            pct_s.as_str(),
+            RectPx {
+                left: body.right - s(52),
+                top: y,
+                right: body.right - s(10),
+                bottom: y + s(18),
+            },
+            s(11),
+            true,
+            true,
+            TextAlign::Right,
+            pal.text_primary,
+        );
+    }
+
+    let foot_y = body.top + s(190);
+    let dn = format_arrow_speed("↓", snap.net_down_bps, units);
+    let up = format_arrow_speed("↑", snap.net_up_bps, units);
+    let ram_s = format_gb_pair(snap.memory.used_bytes, snap.memory.total_bytes);
+    let dsk_s = format_gb_pair(snap.disk.volume_used_bytes, snap.disk.volume_total_bytes);
+    let tot_in = format_total_bytes(snap.net_total_in_bytes);
+    let tot_out = format_total_bytes(snap.net_total_out_bytes);
+
+    let mut l1 = StackStr::<48>::empty();
+    l1.push_bytes(b"net  ");
+    l1.push_bytes(dn.as_str().as_bytes());
+    l1.push_bytes(b"  ");
+    l1.push_bytes(up.as_str().as_bytes());
+    let mut l2 = StackStr::<48>::empty();
+    l2.push_bytes(b"mem  ");
+    l2.push_bytes(ram_s.as_str().as_bytes());
+    let mut l3 = StackStr::<48>::empty();
+    l3.push_bytes(b"vol  ");
+    l3.push_bytes(dsk_s.as_str().as_bytes());
+    let mut l4 = StackStr::<48>::empty();
+    l4.push_bytes(b"tot  in ");
+    l4.push_bytes(tot_in.as_str().as_bytes());
+    l4.push_bytes(b" / out ");
+    l4.push_bytes(tot_out.as_str().as_bytes());
+
+    for (i, line) in [l1.as_str(), l2.as_str(), l3.as_str(), l4.as_str()]
+        .iter()
+        .enumerate()
+    {
+        let ly = foot_y + i as i32 * s(26);
+        text.push(
+            line,
+            RectPx {
+                left: body.left + s(12),
+                top: ly,
+                right: body.right - s(12),
+                bottom: ly + s(20),
+            },
+            s(11),
+            i == 0,
+            true,
+            TextAlign::Left,
+            if i == 0 {
+                pal.accent_primary
+            } else {
+                pal.text_primary
+            },
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_flyout_liquid_glass(
+    canvas: &mut Canvas<'_>,
+    body: RectPx,
+    dpi: u32,
+    pal: &ThemePalette,
+    units: UnitMode,
+    snap: &ResourceSnapshot,
+    dn_s: &[f32],
+    up_s: &[f32],
+    text: &mut TextCmdList,
+) {
+    let s = |dip: i32| scale_px(dip, dpi);
+    let gap = s(10);
+    let tank_h = s(148);
+    let tank_w = (body.width() - gap * 2) / 3;
+
+    let tanks = [
+        ("CPU", snap.cpu_pct, pal.load_color(snap.cpu_pct), 0.5f32),
+        (
+            "MEMORY",
+            snap.memory.used_pct,
+            pal.load_color(snap.memory.used_pct),
+            1.8f32,
+        ),
+        ("DISK", snap.disk.activity_pct, pal.accent_tertiary, 3.1f32),
+    ];
+
+    for (i, (label, pct, col, phase)) in tanks.iter().enumerate() {
+        let x = body.left + i as i32 * (tank_w + gap);
+        let r = RectPx {
+            left: x,
+            top: body.top,
+            right: x + tank_w,
+            bottom: body.top + tank_h,
+        };
+        canvas.draw_liquid_tank(r, *pct / 100.0, *col, col.with_alpha(190), *phase);
+        let p_str = format_pct(*pct);
+        text.push(
+            p_str.as_str(),
+            RectPx {
+                left: r.left,
+                top: r.top + s(50),
+                right: r.right,
+                bottom: r.top + s(78),
+            },
+            s(19),
+            true,
+            false,
+            TextAlign::Center,
+            pal.text_primary,
+        );
+        text.push(
+            label,
+            RectPx {
+                left: r.left,
+                top: r.bottom + s(4),
+                right: r.right,
+                bottom: r.bottom + s(20),
+            },
+            s(10),
+            true,
+            false,
+            TextAlign::Center,
+            pal.text_muted,
+        );
+    }
+
+    let wave_card = RectPx {
+        left: body.left,
+        top: body.top + tank_h + s(26),
+        right: body.right,
+        bottom: body.bottom - s(42),
+    };
+    canvas.fill_rounded_rect(wave_card, s(12) as f32, pal.card_bg);
+    canvas.stroke_rounded_rect(wave_card, s(12) as f32, 1.0, pal.border);
+    let spark_r = RectPx {
+        left: wave_card.left + s(10),
+        top: wave_card.top + s(10),
+        right: wave_card.right - s(10),
+        bottom: wave_card.bottom - s(8),
+    };
+    canvas.draw_sparkline(spark_r, dn_s, pal.accent_primary, 110);
+    canvas.draw_sparkline(spark_r, up_s, pal.accent_secondary, 70);
+
+    draw_net_footer(canvas, body, dpi, pal, units, snap, text, false);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_flyout_heatmap(
+    canvas: &mut Canvas<'_>,
+    body: RectPx,
+    dpi: u32,
+    pal: &ThemePalette,
+    snap: &ResourceSnapshot,
+    cpu_s: &[f32],
+    ram_s: &[f32],
+    dn_s: &[f32],
+    dsk_s: &[f32],
+    text: &mut TextCmdList,
+) {
+    let s = |dip: i32| scale_px(dip, dpi);
+    text.push(
+        "LOAD MATRIX (RECENT WINDOWS)",
+        RectPx {
+            left: body.left,
+            top: body.top,
+            right: body.right,
+            bottom: body.top + s(16),
+        },
+        s(9),
+        true,
+        false,
+        TextAlign::Left,
+        pal.text_muted,
+    );
+
+    let cols = 8;
+    let rows = 2;
+    let gap = s(5);
+    let grid_top = body.top + s(18);
+    let cw = (body.width() - gap * (cols - 1)) / cols;
+    let ch = s(32);
+    for r in 0..rows {
+        for c in 0..cols {
+            let idx = (r * cols + c) as usize;
+            let frac = idx as f32 / (cols * rows - 1).max(1) as f32;
+            let val = sample_series(cpu_s, frac);
+            let tile = RectPx {
+                left: body.left + c * (cw + gap),
+                top: grid_top + r * (ch + gap),
+                right: body.left + c * (cw + gap) + cw,
+                bottom: grid_top + r * (ch + gap) + ch,
+            };
+            canvas.fill_rounded_rect(tile, 5.0, ThemePalette::heatmap_ramp(val));
+            let num = format_int(val * 100.0);
+            text.push(
+                num.as_str(),
+                tile,
+                s(10),
+                true,
+                false,
+                TextAlign::Center,
+                if val > 0.45 && val < 0.78 {
+                    Rgba::rgb(0x14, 0x16, 0x1A)
+                } else {
+                    Rgba::rgb(0xF8, 0xFA, 0xFC)
+                },
+            );
+        }
+    }
+
+    let strips_top = grid_top + rows * (ch + gap) + s(12);
+    text.push(
+        "LAST 48 SECONDS",
+        RectPx {
+            left: body.left,
+            top: strips_top,
+            right: body.right,
+            bottom: strips_top + s(16),
+        },
+        s(9),
+        true,
+        false,
+        TextAlign::Left,
+        pal.text_muted,
+    );
+
+    let streams = [
+        ("CPU", cpu_s, snap.cpu_pct),
+        ("MEM", ram_s, snap.memory.used_pct),
+        ("NET", dn_s, dn_s.last().copied().unwrap_or(0.0) * 100.0),
+        ("DISK", dsk_s, snap.disk.activity_pct),
+    ];
+    let row_h = s(30);
+    let cells = 28;
+    for (i, (label, ser, _cur)) in streams.iter().enumerate() {
+        let ry = strips_top + s(20) + i as i32 * row_h;
+        text.push(
+            label,
+            RectPx {
+                left: body.left,
+                top: ry,
+                right: body.left + s(40),
+                bottom: ry + s(20),
+            },
+            s(10),
+            true,
+            false,
+            TextAlign::Left,
+            pal.text_muted,
+        );
+        let strip_l = body.left + s(44);
+        let strip_r = body.right;
+        let cell_w = ((strip_r - strip_l - (cells - 1)) / cells).max(2);
+        for c in 0..cells {
+            let f = c as f32 / (cells - 1).max(1) as f32;
+            let v = sample_series(ser, f);
+            let x = strip_l + c * (cell_w + 1);
+            let cr = RectPx {
+                left: x,
+                top: ry + s(2),
+                right: (x + cell_w).min(strip_r),
+                bottom: ry + s(18),
+            };
+            canvas.fill_rounded_rect(cr, 1.0, ThemePalette::heatmap_ramp(v));
+        }
+    }
+
+    // Smooth cold-blue-to-hot-red legend bar at bottom ("idle ... saturated")
+    let leg_y = body.bottom - s(24);
+    let leg_h = s(7);
+    let leg_w = body.width().max(1);
+    for px in 0..leg_w {
+        let frac = px as f32 / (leg_w - 1).max(1) as f32;
+        let col = ThemePalette::heatmap_ramp(frac);
+        for y in leg_y..(leg_y + leg_h) {
+            canvas.blend_pixel(body.left + px, y, col, 1.0);
+        }
+    }
+    text.push(
+        "idle",
+        RectPx {
+            left: body.left,
+            top: leg_y + leg_h + 2,
+            right: body.left + s(60),
+            bottom: body.bottom,
+        },
+        s(9),
+        false,
+        false,
+        TextAlign::Left,
+        pal.text_muted,
+    );
+    text.push(
+        "saturated",
+        RectPx {
+            left: body.right - s(80),
+            top: leg_y + leg_h + 2,
+            right: body.right,
+            bottom: body.bottom,
+        },
+        s(9),
+        false,
+        false,
+        TextAlign::Right,
+        pal.text_muted,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_flyout_bento(
+    canvas: &mut Canvas<'_>,
+    body: RectPx,
+    dpi: u32,
+    pal: &ThemePalette,
+    units: UnitMode,
+    snap: &ResourceSnapshot,
+    cpu_s: &[f32],
+    dn_s: &[f32],
+    text: &mut TextCmdList,
+) {
+    let s = |dip: i32| scale_px(dip, dpi);
+    let gap = s(8);
+    let top_h = s(126);
+    let left_w = (body.width() * 60) / 100;
+
+    // Top-left: Big CPU bento tile
+    let cpu_card = RectPx {
+        left: body.left,
+        top: body.top,
+        right: body.left + left_w,
+        bottom: body.top + top_h,
+    };
+    canvas.fill_rounded_rect(cpu_card, s(12) as f32, pal.card_bg);
+    canvas.stroke_rounded_rect(cpu_card, s(12) as f32, 1.0, pal.border);
+    text.push(
+        "CPU",
+        RectPx {
+            left: cpu_card.left + s(12),
+            top: cpu_card.top + s(8),
+            right: cpu_card.right - s(10),
+            bottom: cpu_card.top + s(22),
+        },
+        s(9),
+        true,
+        false,
+        TextAlign::Left,
+        pal.text_muted,
+    );
+    let cpu_p = format_pct(snap.cpu_pct);
+    text.push(
+        cpu_p.as_str(),
+        RectPx {
+            left: cpu_card.left + s(12),
+            top: cpu_card.top + s(20),
+            right: cpu_card.right - s(10),
+            bottom: cpu_card.top + s(54),
+        },
+        s(26),
+        true,
+        false,
+        TextAlign::Left,
+        pal.text_primary,
+    );
+    canvas.draw_sparkline(
+        RectPx {
+            left: cpu_card.left + s(10),
+            top: cpu_card.top + s(62),
+            right: cpu_card.right - s(10),
+            bottom: cpu_card.bottom - s(10),
+        },
+        cpu_s,
+        pal.load_color(snap.cpu_pct),
+        90,
+    );
+
+    // Top-right: Disk/RAM ring tile
+    let ring_card = RectPx {
+        left: cpu_card.right + gap,
+        top: body.top,
+        right: body.right,
+        bottom: body.top + top_h,
+    };
+    canvas.fill_rounded_rect(ring_card, s(12) as f32, pal.card_bg);
+    canvas.stroke_rounded_rect(ring_card, s(12) as f32, 1.0, pal.border);
+    text.push(
+        "DISK",
+        RectPx {
+            left: ring_card.left + s(10),
+            top: ring_card.top + s(8),
+            right: ring_card.right - s(10),
+            bottom: ring_card.top + s(22),
+        },
+        s(9),
+        true,
+        false,
+        TextAlign::Left,
+        pal.text_muted,
+    );
+    let rcx = (ring_card.left + ring_card.right) as f32 * 0.5;
+    let rcy = ring_card.top as f32 + s(64) as f32;
+    let rr = s(28) as f32;
+    canvas.draw_arc(rcx, rcy, rr, 6.0, 0.0, 360.0, pal.track_bg);
+    canvas.draw_arc(
+        rcx,
+        rcy,
+        rr,
+        6.0,
+        0.0,
+        (snap.disk.activity_pct / 100.0) * 360.0,
+        pal.load_color(snap.disk.activity_pct),
+    );
+    let dsk_p = format_pct(snap.disk.activity_pct);
+    text.push(
+        dsk_p.as_str(),
+        RectPx {
+            left: ring_card.left,
+            top: (rcy - s(10) as f32) as i32,
+            right: ring_card.right,
+            bottom: (rcy + s(12) as f32) as i32,
+        },
+        s(14),
+        true,
+        false,
+        TextAlign::Center,
+        pal.text_primary,
+    );
+
+    // Middle row: Memory card (left) + Network Ubuntu-orange card (right)
+    let mid_top = cpu_card.bottom + gap;
+    let mid_h = s(92);
+    let half_w = (body.width() - gap) / 2;
+
+    let mem_card = RectPx {
+        left: body.left,
+        top: mid_top,
+        right: body.left + half_w,
+        bottom: mid_top + mid_h,
+    };
+    canvas.fill_rounded_rect(mem_card, s(12) as f32, pal.card_bg);
+    canvas.stroke_rounded_rect(mem_card, s(12) as f32, 1.0, pal.border);
+    text.push(
+        "MEMORY",
+        RectPx {
+            left: mem_card.left + s(10),
+            top: mem_card.top + s(8),
+            right: mem_card.right - s(10),
+            bottom: mem_card.top + s(22),
+        },
+        s(9),
+        true,
+        false,
+        TextAlign::Left,
+        pal.text_muted,
+    );
+    let ram_p = format_pct(snap.memory.used_pct);
+    text.push(
+        ram_p.as_str(),
+        RectPx {
+            left: mem_card.left + s(10),
+            top: mem_card.top + s(22),
+            right: mem_card.right - s(10),
+            bottom: mem_card.top + s(48),
+        },
+        s(20),
+        true,
+        false,
+        TextAlign::Left,
+        pal.text_primary,
+    );
+    let mtrack = RectPx {
+        left: mem_card.left + s(10),
+        top: mem_card.top + s(56),
+        right: mem_card.right - s(10),
+        bottom: mem_card.top + s(63),
+    };
+    canvas.fill_rounded_rect(mtrack, 3.5, pal.track_bg);
+    let mfw = ((mtrack.width() as f32 * (snap.memory.used_pct / 100.0).clamp(0.05, 1.0)).round()
+        as i32)
+        .max(5);
+    canvas.fill_rounded_rect(
+        RectPx {
+            left: mtrack.left,
+            top: mtrack.top,
+            right: (mtrack.left + mfw).min(mtrack.right),
+            bottom: mtrack.bottom,
+        },
+        3.5,
+        pal.load_color(snap.memory.used_pct),
+    );
+    let ram_gb = format_gb_pair(snap.memory.used_bytes, snap.memory.total_bytes);
+    text.push(
+        ram_gb.as_str(),
+        RectPx {
+            left: mem_card.left + s(10),
+            top: mem_card.top + s(68),
+            right: mem_card.right - s(10),
+            bottom: mem_card.bottom - s(4),
+        },
+        s(9),
+        false,
+        false,
+        TextAlign::Left,
+        pal.text_muted,
+    );
+
+    let net_card = RectPx {
+        left: mem_card.right + gap,
+        top: mid_top,
+        right: body.right,
+        bottom: mid_top + mid_h,
+    };
+    canvas.fill_rounded_rect(net_card, s(12) as f32, pal.card_bg);
+    canvas.stroke_rounded_rect(net_card, s(12) as f32, 1.0, pal.border);
+    text.push(
+        "NETWORK",
+        RectPx {
+            left: net_card.left + s(10),
+            top: net_card.top + s(8),
+            right: net_card.right - s(10),
+            bottom: net_card.top + s(22),
+        },
+        s(9),
+        true,
+        false,
+        TextAlign::Left,
+        pal.text_muted,
+    );
+    let dn = format_arrow_speed("↓", snap.net_down_bps, units);
+    let up = format_arrow_speed("↑", snap.net_up_bps, units);
+    text.push(
+        dn.as_str(),
+        RectPx {
+            left: net_card.left + s(10),
+            top: net_card.top + s(22),
+            right: net_card.right - s(8),
+            bottom: net_card.top + s(40),
+        },
+        s(13),
+        true,
+        false,
+        TextAlign::Left,
+        pal.text_primary,
+    );
+    text.push(
+        up.as_str(),
+        RectPx {
+            left: net_card.left + s(10),
+            top: net_card.top + s(40),
+            right: net_card.right - s(8),
+            bottom: net_card.top + s(54),
+        },
+        s(10),
+        false,
+        false,
+        TextAlign::Left,
+        pal.text_muted,
+    );
+    canvas.draw_sparkline(
+        RectPx {
+            left: net_card.left + s(8),
+            top: net_card.top + s(58),
+            right: net_card.right - s(8),
+            bottom: net_card.bottom - s(8),
+        },
+        dn_s,
+        pal.accent_secondary, // Ubuntu orange!
+        95,
+    );
+
+    // Bottom row: 3 small white bento tiles
+    let bot_top = mem_card.bottom + gap;
+    let bw = (body.width() - gap * 2) / 3;
+    let vol_p = format_pct(snap.disk.volume_used_pct);
+    let tot_in = format_total_bytes(snap.net_total_in_bytes);
+    let tot_out = format_total_bytes(snap.net_total_out_bytes);
+    let pills = [
+        ("VOL C:", vol_p.as_str()),
+        ("IN TOT", tot_in.as_str()),
+        ("OUT TOT", tot_out.as_str()),
+    ];
+    for (i, (lbl, val)) in pills.iter().enumerate() {
+        let x = body.left + i as i32 * (bw + gap);
+        let r = RectPx {
+            left: x,
+            top: bot_top,
+            right: (x + bw).min(body.right),
+            bottom: body.bottom,
+        };
+        canvas.fill_rounded_rect(r, s(10) as f32, pal.card_bg);
+        canvas.stroke_rounded_rect(r, s(10) as f32, 1.0, pal.border);
+        text.push(
+            lbl,
+            RectPx {
+                left: r.left + s(10),
+                top: r.top + s(10),
+                right: r.right - s(8),
+                bottom: r.top + s(24),
+            },
+            s(9),
+            true,
+            false,
+            TextAlign::Left,
+            pal.text_muted,
+        );
+        text.push(
+            val,
+            RectPx {
+                left: r.left + s(10),
+                top: r.top + s(28),
+                right: r.right - s(8),
+                bottom: r.bottom - s(8),
+            },
+            s(14),
+            true,
+            false,
+            TextAlign::Left,
+            pal.text_primary,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_flyout_stacked_area(
+    canvas: &mut Canvas<'_>,
+    body: RectPx,
+    dpi: u32,
+    pal: &ThemePalette,
+    units: UnitMode,
+    snap: &ResourceSnapshot,
+    cpu_us: &[f32],
+    cpu_ss: &[f32],
+    ram_s: &[f32],
+    dn_s: &[f32],
+    dsk_s: &[f32],
+    text: &mut TextCmdList,
+) {
+    let s = |dip: i32| scale_px(dip, dpi);
+    let main_card = RectPx {
+        left: body.left,
+        top: body.top,
+        right: body.right,
+        bottom: body.top + s(144),
+    };
+    canvas.fill_rounded_rect(main_card, s(10) as f32, pal.card_bg);
+    canvas.stroke_rounded_rect(main_card, s(10) as f32, 1.0, pal.border);
+
+    let chart = RectPx {
+        left: main_card.left + s(8),
+        top: main_card.top + s(10),
+        right: main_card.right - s(8),
+        bottom: main_card.bottom - s(10),
+    };
+    canvas.draw_dashed_hline(
+        chart.left,
+        chart.right,
+        chart.top + chart.height() / 3,
+        pal.border,
+    );
+    canvas.draw_dashed_hline(
+        chart.left,
+        chart.right,
+        chart.top + (chart.height() * 2) / 3,
+        pal.border,
+    );
+    canvas.draw_stacked_3layer(
+        chart,
+        cpu_us,
+        cpu_ss,
+        dsk_s,
+        pal.accent_primary,
+        pal.accent_secondary,
+        pal.accent_tertiary,
+    );
+
+    // 3-column series legend (User, System, Disk I/O)
+    let leg_y = main_card.bottom + s(8);
+    let lw = body.width() / 3;
+    let u_p = format_pct(snap.cpu_user_pct);
+    let sy_p = format_pct(snap.cpu_system_pct);
+    let io_p = format_pct(snap.disk.activity_pct);
+    let leg = [
+        ("User", u_p.as_str(), pal.accent_primary),
+        ("System", sy_p.as_str(), pal.accent_secondary),
+        ("Disk I/O", io_p.as_str(), pal.accent_tertiary),
+    ];
+    for (i, (lbl, val, col)) in leg.iter().enumerate() {
+        let lx = body.left + i as i32 * lw;
+        canvas.fill_circle(lx as f32 + 4.0, leg_y as f32 + s(7) as f32, 3.5, *col);
+        text.push(
+            lbl,
+            RectPx {
+                left: lx + s(12),
+                top: leg_y,
+                right: lx + lw,
+                bottom: leg_y + s(14),
+            },
+            s(10),
+            false,
+            false,
+            TextAlign::Left,
+            pal.text_muted,
+        );
+        text.push(
+            val,
+            RectPx {
+                left: lx + s(12),
+                top: leg_y + s(15),
+                right: lx + lw,
+                bottom: leg_y + s(32),
+            },
+            s(13),
+            true,
+            false,
+            TextAlign::Left,
+            pal.text_primary,
+        );
+    }
+
+    // BREAKDOWN 3 mini area cards
+    let bd_top = leg_y + s(40);
+    text.push(
+        "BREAKDOWN",
+        RectPx {
+            left: body.left,
+            top: bd_top,
+            right: body.right,
+            bottom: bd_top + s(14),
+        },
+        s(9),
+        true,
+        false,
+        TextAlign::Left,
+        pal.text_muted,
+    );
+
+    let gap = s(8);
+    let mw = (body.width() - gap * 2) / 3;
+    let mini_top = bd_top + s(18);
+    let ram_p = format_pct(snap.memory.used_pct);
+    let dn_lbl = format_speed(snap.net_down_bps, units);
+    let dsk_p = format_pct(snap.disk.activity_pct);
+
+    let minis = [
+        ("MEMORY", ram_p.as_str(), ram_s, pal.accent_quaternary),
+        ("NETWORK", dn_lbl.as_str(), dn_s, pal.accent_primary),
+        ("DISK", dsk_p.as_str(), dsk_s, pal.accent_secondary),
+    ];
+    for (i, (lbl, val, ser, col)) in minis.iter().enumerate() {
+        let x = body.left + i as i32 * (mw + gap);
+        let card = RectPx {
+            left: x,
+            top: mini_top,
+            right: (x + mw).min(body.right),
+            bottom: body.bottom,
+        };
+        canvas.fill_rounded_rect(card, s(8) as f32, pal.card_bg);
+        canvas.stroke_rounded_rect(card, s(8) as f32, 1.0, pal.border);
+        canvas.draw_sparkline(
+            RectPx {
+                left: card.left + s(5),
+                top: card.top + s(6),
+                right: card.right - s(5),
+                bottom: card.bottom - s(36),
+            },
+            ser,
+            *col,
+            135,
+        );
+        text.push(
+            lbl,
+            RectPx {
+                left: card.left + s(6),
+                top: card.bottom - s(32),
+                right: card.right - s(6),
+                bottom: card.bottom - s(18),
+            },
+            s(9),
+            true,
+            false,
+            TextAlign::Left,
+            pal.text_muted,
+        );
+        text.push(
+            val,
+            RectPx {
+                left: card.left + s(6),
+                top: card.bottom - s(18),
+                right: card.right - s(6),
+                bottom: card.bottom - s(4),
+            },
+            s(11),
+            true,
+            false,
+            TextAlign::Left,
+            pal.text_primary,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_flyout_led_meter(
+    canvas: &mut Canvas<'_>,
+    body: RectPx,
+    dpi: u32,
+    pal: &ThemePalette,
+    units: UnitMode,
+    snap: &ResourceSnapshot,
+    cpu_s: &[f32],
+    history: &ResourceHistory,
+    text: &mut TextCmdList,
+) {
+    let s = |dip: i32| scale_px(dip, dpi);
+    let eq_card = RectPx {
+        left: body.left,
+        top: body.top,
+        right: body.right,
+        bottom: body.top + s(168),
+    };
+    canvas.fill_rounded_rect(eq_card, s(10) as f32, pal.card_bg);
+    canvas.stroke_rounded_rect(eq_card, s(10) as f32, 1.0, pal.border);
+
+    let cols = 8;
+    let gap = s(6);
+    let inner_l = eq_card.left + s(14);
+    let inner_r = eq_card.right - s(14);
+    let col_w = ((inner_r - inner_l - gap * (cols - 1)) / cols).max(8);
+    let peak = (history.cpu_pct.max_value() / 100.0).clamp(0.0, 1.0);
+
+    for c in 0..cols {
+        let frac = c as f32 / (cols - 1).max(1) as f32;
+        let lv = sample_series(cpu_s, frac);
+        let col_peak = (lv + 0.14).min(peak.max(lv));
+        let r = RectPx {
+            left: inner_l + c * (col_w + gap),
+            top: eq_card.top + s(14),
+            right: inner_l + c * (col_w + gap) + col_w,
+            bottom: eq_card.bottom - s(24),
+        };
+        canvas.draw_led_bar_vertical(r, lv, col_peak, 11, pal);
+
+        let mut lbl = StackStr::<8>::empty();
+        lbl.push_byte(b't');
+        lbl.push_byte(b'0' + c as u8);
+        text.push(
+            lbl.as_str(),
+            RectPx {
+                left: r.left,
+                top: eq_card.bottom - s(20),
+                right: r.right,
+                bottom: eq_card.bottom - s(4),
+            },
+            s(9),
+            false,
+            false,
+            TextAlign::Center,
+            pal.text_muted,
+        );
+    }
+
+    // 3 horizontal segmented LED bars: MEM, DISK, NET
+    let strip_card = RectPx {
+        left: body.left,
+        top: eq_card.bottom + s(10),
+        right: body.right,
+        bottom: body.bottom,
+    };
+    canvas.fill_rounded_rect(strip_card, s(10) as f32, pal.card_bg);
+    canvas.stroke_rounded_rect(strip_card, s(10) as f32, 1.0, pal.border);
+
+    let ram_s = format_pct(snap.memory.used_pct);
+    let dsk_s = format_pct(snap.disk.activity_pct);
+    let net_s = format_speed(snap.net_down_bps, units);
+    let rows = [
+        ("MEM", snap.memory.used_pct / 100.0, ram_s.as_str()),
+        ("DISK", snap.disk.activity_pct / 100.0, dsk_s.as_str()),
+        (
+            "NET",
+            (snap.net_down_bps / 12_500_000.0).clamp(0.0, 1.0) as f32,
+            net_s.as_str(),
+        ),
+    ];
+    let rh = (strip_card.height() - s(18)) / 3;
+    for (i, (lbl, lv, val)) in rows.iter().enumerate() {
+        let ry = strip_card.top + s(9) + i as i32 * rh;
+        text.push(
+            lbl,
+            RectPx {
+                left: strip_card.left + s(12),
+                top: ry,
+                right: strip_card.left + s(50),
+                bottom: ry + rh - s(4),
+            },
+            s(10),
+            true,
+            false,
+            TextAlign::Left,
+            pal.text_muted,
+        );
+        canvas.draw_led_bar_horizontal(
+            RectPx {
+                left: strip_card.left + s(54),
+                top: ry + s(6),
+                right: strip_card.right - s(66),
+                bottom: ry + rh - s(10),
+            },
+            *lv,
+            16,
+            pal,
+        );
+        text.push(
+            val,
+            RectPx {
+                left: strip_card.right - s(64),
+                top: ry,
+                right: strip_card.right - s(10),
+                bottom: ry + rh - s(4),
+            },
+            s(10),
+            true,
+            false,
+            TextAlign::Right,
+            pal.text_primary,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_flyout_orbit(
+    canvas: &mut Canvas<'_>,
+    body: RectPx,
+    dpi: u32,
+    pal: &ThemePalette,
+    units: UnitMode,
+    snap: &ResourceSnapshot,
+    cpu_s: &[f32],
+    ram_s: &[f32],
+    dn_s: &[f32],
+    text: &mut TextCmdList,
+) {
+    let s = |dip: i32| scale_px(dip, dpi);
+    let top_card = RectPx {
+        left: body.left,
+        top: body.top,
+        right: body.right,
+        bottom: body.top + s(156),
+    };
+    canvas.fill_rounded_rect(top_card, s(10) as f32, pal.card_bg);
+    canvas.stroke_rounded_rect(top_card, s(10) as f32, 1.0, pal.border);
+
+    let cx = top_card.left as f32 + s(80) as f32;
+    let cy = (top_card.top + top_card.bottom) as f32 * 0.5 + s(4) as f32;
+    let r1 = s(54) as f32;
+    let r2 = s(40) as f32;
+    let r3 = s(26) as f32;
+    let net_frac = (snap.net_down_bps / 12_500_000.0).clamp(0.08, 1.0) as f32;
+
+    // 270-degree open concentric rings matching Concept 10 Orbit
+    canvas.draw_arc(cx, cy, r1, 8.0, 225.0, 270.0, pal.track_bg);
+    canvas.draw_arc(
+        cx,
+        cy,
+        r1,
+        8.0,
+        225.0,
+        (snap.cpu_pct / 100.0) * 270.0,
+        pal.load_color(snap.cpu_pct),
+    );
+    canvas.draw_arc(cx, cy, r2, 8.0, 225.0, 270.0, pal.track_bg);
+    canvas.draw_arc(
+        cx,
+        cy,
+        r2,
+        8.0,
+        225.0,
+        (snap.memory.used_pct / 100.0) * 270.0,
+        pal.accent_secondary,
+    );
+    canvas.draw_arc(cx, cy, r3, 8.0, 225.0, 270.0, pal.track_bg);
+    canvas.draw_arc(
+        cx,
+        cy,
+        r3,
+        8.0,
+        225.0,
+        net_frac * 270.0,
+        pal.accent_tertiary,
+    );
+
+    let legend_x = top_card.left + s(158);
+    let cpu_p = format_pct(snap.cpu_pct);
+    let ram_p = format_pct(snap.memory.used_pct);
+    let net_v = format_speed(snap.net_down_bps, units);
+    let legend = [
+        ("CPU", cpu_p.as_str(), pal.load_color(snap.cpu_pct)),
+        ("MEMORY", ram_p.as_str(), pal.accent_secondary),
+        ("NETWORK", net_v.as_str(), pal.accent_tertiary),
+    ];
+    for (i, (lbl, val, col)) in legend.iter().enumerate() {
+        let ly = top_card.top + s(18) + i as i32 * s(42);
+        canvas.fill_circle(legend_x as f32 + 4.0, ly as f32 + s(7) as f32, 3.8, *col);
+        text.push(
+            lbl,
+            RectPx {
+                left: legend_x + s(14),
+                top: ly,
+                right: top_card.right - s(10),
+                bottom: ly + s(14),
+            },
+            s(9),
+            true,
+            false,
+            TextAlign::Left,
+            pal.text_muted,
+        );
+        text.push(
+            val,
+            RectPx {
+                left: legend_x + s(14),
+                top: ly + s(14),
+                right: top_card.right - s(10),
+                bottom: ly + s(34),
+            },
+            s(15),
+            true,
+            false,
+            TextAlign::Left,
+            pal.text_primary,
+        );
+    }
+
+    // LAST 48 S: 3 separate colored sparkline rows (CPU cyan, MEM lavender, NET amber)
+    let bot_card = RectPx {
+        left: body.left,
+        top: top_card.bottom + s(10),
+        right: body.right,
+        bottom: body.bottom,
+    };
+    canvas.fill_rounded_rect(bot_card, s(10) as f32, pal.card_bg);
+    canvas.stroke_rounded_rect(bot_card, s(10) as f32, 1.0, pal.border);
+
+    text.push(
+        "LAST 48 S",
+        RectPx {
+            left: bot_card.left + s(12),
+            top: bot_card.top + s(8),
+            right: bot_card.right - s(12),
+            bottom: bot_card.top + s(22),
+        },
+        s(9),
+        true,
+        false,
+        TextAlign::Left,
+        pal.text_muted,
+    );
+
+    let streams = [
+        ("CPU", cpu_s, pal.accent_primary),
+        ("MEM", ram_s, pal.accent_secondary),
+        ("NET", dn_s, pal.accent_tertiary),
+    ];
+    let rh = (bot_card.height() - s(48)) / 3;
+    for (i, (lbl, ser, col)) in streams.iter().enumerate() {
+        let ry = bot_card.top + s(26) + i as i32 * rh;
+        text.push(
+            lbl,
+            RectPx {
+                left: bot_card.left + s(12),
+                top: ry,
+                right: bot_card.left + s(50),
+                bottom: ry + rh - s(4),
+            },
+            s(10),
+            true,
+            false,
+            TextAlign::Left,
+            pal.text_muted,
+        );
+        canvas.draw_sparkline(
+            RectPx {
+                left: bot_card.left + s(54),
+                top: ry + s(3),
+                right: bot_card.right - s(12),
+                bottom: ry + rh - s(6),
+            },
+            ser,
+            *col,
+            85,
+        );
+    }
+
+    let mut foot = StackStr::<48>::empty();
+    foot.push_bytes(b"Disk ");
+    let dp = format_pct(snap.disk.activity_pct);
+    foot.push_bytes(dp.as_str().as_bytes());
+    foot.push_bytes(b"  |  Vol C: ");
+    let vp = format_pct(snap.disk.volume_used_pct);
+    foot.push_bytes(vp.as_str().as_bytes());
+    text.push(
+        foot.as_str(),
+        RectPx {
+            left: bot_card.left + s(12),
+            top: bot_card.bottom - s(20),
+            right: bot_card.right - s(12),
+            bottom: bot_card.bottom - s(4),
+        },
+        s(9),
+        false,
+        false,
+        TextAlign::Left,
+        pal.text_muted,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_net_footer(
+    canvas: &mut Canvas<'_>,
+    body: RectPx,
+    dpi: u32,
+    pal: &ThemePalette,
+    units: UnitMode,
+    snap: &ResourceSnapshot,
+    text: &mut TextCmdList,
+    mono: bool,
+) {
+    let s = |dip: i32| scale_px(dip, dpi);
+    let foot = RectPx {
+        left: body.left,
+        top: body.bottom - s(34),
+        right: body.right,
+        bottom: body.bottom,
+    };
+    canvas.fill_rounded_rect(foot, s(8) as f32, pal.card_bg);
+    canvas.stroke_rounded_rect(foot, s(8) as f32, 1.0, pal.border);
+
+    let dn = format_arrow_speed("↓", snap.net_down_bps, units);
+    let up = format_arrow_speed("↑", snap.net_up_bps, units);
+    let mid_x = i32::midpoint(foot.left, foot.right);
+    text.push(
+        dn.as_str(),
+        RectPx {
+            left: foot.left + s(10),
+            top: foot.top,
+            right: mid_x,
+            bottom: foot.bottom,
+        },
+        s(11),
+        true,
+        mono,
+        TextAlign::Left,
+        pal.accent_primary,
+    );
+    text.push(
+        up.as_str(),
+        RectPx {
+            left: mid_x,
+            top: foot.top,
+            right: foot.right - s(10),
+            bottom: foot.bottom,
+        },
+        s(11),
+        true,
+        mono,
+        TextAlign::Right,
+        pal.accent_secondary,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::compute_layout_metrics;
+    use crate::resources::{DiskSnapshot, MemorySnapshot};
+
+    fn sample_state() -> (ResourceSnapshot, ResourceHistory) {
+        let snap = ResourceSnapshot {
+            cpu_pct: 42.0,
+            cpu_user_pct: 28.0,
+            cpu_system_pct: 14.0,
+            memory: MemorySnapshot::from_totals(16 * 1024 * 1024 * 1024, 6 * 1024 * 1024 * 1024),
+            disk: DiskSnapshot {
+                activity_pct: 24.0,
+                read_bps: 12_000_000.0,
+                write_bps: 4_500_000.0,
+                volume_used_bytes: 240 * 1024 * 1024 * 1024,
+                volume_total_bytes: 512 * 1024 * 1024 * 1024,
+                volume_used_pct: 46.8,
+            },
+            net_up_bps: 2_400_000.0,
+            net_down_bps: 18_500_000.0,
+            net_total_in_bytes: 1_250_000_000,
+            net_total_out_bytes: 340_000_000,
+        };
+        let mut hist = ResourceHistory::new();
+        for i in 0..36 {
+            let wave = ((i as f32 * 0.4).sin() * 20.0 + 45.0).clamp(5.0, 95.0);
+            hist.push_sample(
+                wave,
+                wave * 0.65,
+                wave * 0.35,
+                60.0 + (i % 5) as f32,
+                18.0 + (i % 9) as f32,
+                10_000_000.0,
+                2_000_000.0,
+            );
+        }
+        (snap, hist)
+    }
+
+    #[test]
+    fn all_11_styles_render_taskbar_and_flyout_cleanly() {
+        let (snap, hist) = sample_state();
+        let metrics = compute_layout_metrics(48, 96, true);
+        let mut cmds = TextCmdList::new();
+
+        for style in StyleTheme::ALL {
+            let (w, h) = taskbar_widget_size(metrics, style, DisplayMode::ResourceMonitor);
+            let mut buf = vec![0u32; (w * h) as usize];
+            render_taskbar_strip(
+                &mut buf,
+                w,
+                h,
+                metrics,
+                style,
+                DisplayMode::ResourceMonitor,
+                false,
+                UnitMode::Bytes,
+                &snap,
+                &hist,
+                &mut cmds,
+            );
+            assert!(
+                !cmds.as_slice().is_empty(),
+                "style {style:?} emitted no text"
+            );
+            assert!(
+                buf.iter().any(|&p| (p >> 24) > 0),
+                "style {style:?} drew empty taskbar"
+            );
+
+            let mut fbuf = vec![0u32; (FLYOUT_WIDTH_DIP * FLYOUT_HEIGHT_DIP) as usize];
+            render_resource_flyout(
+                &mut fbuf,
+                FLYOUT_WIDTH_DIP,
+                FLYOUT_HEIGHT_DIP,
+                96,
+                style,
+                false,
+                UnitMode::Bytes,
+                &snap,
+                &hist,
+                &mut cmds,
+            );
+            assert!(
+                !cmds.as_slice().is_empty(),
+                "style {style:?} flyout emitted no text"
+            );
+            assert!(
+                fbuf.iter().any(|&p| (p >> 24) > 200),
+                "style {style:?} drew empty flyout"
+            );
+        }
+    }
+}

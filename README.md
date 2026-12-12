@@ -1,16 +1,15 @@
 <div align="center">
   <img src="assets/icon.png" alt="NetSpeedBar Icon" width="96" height="96" />
-  <h1>NetSpeedBar</h1>
+  <h1>NetSpeedBar v2</h1>
   <p>
-    <strong>A featherweight, native ARM64 network speed indicator for the Windows 11 taskbar.</strong><br />
-    Pure Rust &bull; Win32 + GDI &bull; Zero background runtime &bull; Snapdragon / ARM64 native
+    <strong>A featherweight, native Windows 11 (ARM64 &amp; x86_64) taskbar network &amp; resource monitor with 10 visual theme concepts.</strong><br />
+    Pure Rust &bull; Win32 + GDI / Direct2D &bull; Zero background runtime &bull; 0 heap allocations/tick
   </p>
 
   <p>
-    <img src="https://img.shields.io/badge/Windows%2011-ARM64%20Native-0078D4?style=flat-square&logo=windows11&logoColor=white" alt="Windows 11 ARM64" />
+    <img src="https://img.shields.io/badge/Windows%2011-ARM64%20%26%20x64-0078D4?style=flat-square&logo=windows11&logoColor=white" alt="Windows 11 ARM64 and x64" />
     <img src="https://img.shields.io/badge/Rust-Pure%20Win32-DEA584?style=flat-square&logo=rust&logoColor=black" alt="Pure Rust" />
-    <img src="https://img.shields.io/badge/Binary-272%20KB-2EA043?style=flat-square" alt="Binary Size 272 KB" />
-    <img src="https://img.shields.io/badge/Private%20Commit-2.68%20MB-2EA043?style=flat-square" alt="Memory 2.68 MB" />
+    <img src="https://img.shields.io/badge/Themes-10%20Styles%20%2B%20Classic-8B5CF6?style=flat-square" alt="10 Themes plus Classic" />
     <img src="https://img.shields.io/badge/Tick%20Allocs-0-2EA043?style=flat-square" alt="Zero Tick Allocations" />
     <img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License" />
   </p>
@@ -18,68 +17,52 @@
 
 ---
 
-## Why NetSpeedBar?
+## What's New in v2.0.0
 
-Windows 11 removed classic taskbar deskbands, leaving no built-in way to monitor live upload (`↑`) and download (`↓`) speeds directly on the taskbar. **NetSpeedBar** fills that gap as a single tiny native `.exe` designed specifically for battery-conscious Windows 11 ARM64 laptops (like Snapdragon X / Copilot+ PCs) with zero WebViews, zero frameworks, and zero idle wakeups when paused.
-
-## Features
-
-- **Live Taskbar Readout** — Shows real-time upload (`↑`) and download (`↓`) throughput every second using read-only Windows IP Helper counters (`GetIfTable2` / `GetIfEntry2`). Never modifies Wi-Fi or network adapter settings.
-- **Smart Auto Adapter Filtering** — Sums active physical hardware adapters (Wi-Fi, Ethernet, WWAN/5G) and excludes loopback, tunnels, Hyper-V/WSL virtual switches, and duplicate VPN counters.
-- **Native Windows 11 Styling** — Transparent (`1/255` alpha hit-testable) background, automatic dark/light theme colors (`SystemUsesLightTheme`), and `Segoe UI Variable Text`.
-- **Normal & Small Taskbar Scaling** — Automatically scales widget height, font size, and layout proportionally to the taskbar height (`48 DIP` normal and `32–36 DIP` small taskbars) across `100%`–`200%` DPI without clipping.
-- **Compute & Battery Efficient**
-  - Single UI thread with a Win32 message loop (`no async runtime`, `no background worker threads`).
-  - **0 heap allocations per steady-state tick** (verified across 1,000 ticks with a counting global allocator).
-  - **Change-only redraw**: skips rendering and `UpdateLayeredWindow` whenever formatted text hasn't changed.
-  - **EcoQoS & event-driven pause**: runs on efficiency cores (`PROCESS_POWER_THROTTLING_EXECUTION_SPEED`), uses `SetCoalescableTimer` (`100 ms` tolerance), scopes `EVENT_OBJECT_LOCATIONCHANGE` strictly to `Shell_TrayWnd`'s thread, and kills its timer completely when fullscreen, locked, display-off, or suspended.
-- **Right-Click Context Menu & Lazy Tooltip**
-  - **Units**: `Bytes/s (KB/s, MB/s)` or `Bits/s (Kbps, Mbps)`
-  - **Layout**: `Two lines` or `One line`
-  - **Tray Offset**: `0 px`, `8 px (Default)`, `16 px`, `24 px`, `32 px`
-  - **Adapter**: `Auto (Physical)` or pin a specific adapter (persisted by stable `LUID`)
-  - **Start with Windows**: lightweight `HKCU\...\Run` entry (no service or scheduled task)
-  - **Reload config** & **Exit** (tears down all hooks/timers and exits completely)
-- **Hover Tooltip** — Populated lazily only on hover (`TTN_GETDISPINFOW`) with active adapter name(s) and session totals (`↓` / `↑`).
+- **Full-Fledged Resource Monitor (Taskbar Strip + Click-to-Open Flyout)** — Monitors live **CPU** (total + user/system split via `GetSystemTimes`), **RAM** (`GlobalMemoryStatusEx`), **Network** (`↑`/`↓` throughput + session totals via `GetIfTable2`/`GetIfEntry2`), and **Disk** (I/O activity % + read/write throughput via `IOCTL_DISK_PERFORMANCE` + `C:` volume usage via `GetDiskFreeSpaceExW`). Left-click the taskbar strip to toggle a live-updating `348×380 DIP` layered flyout popover anchored above the widget.
+- **All 10 Figma Theme Concepts (+ Classic v1)** — Switch instantly from the right-click **Theme Style** menu or `config.toml`:
+  1. **Pulse** — Rolling sparklines (CPU traffic-light, Memory green, Network fixed blue `#60A5FA`) + expanded trend card flyout.
+  2. **Rings** — Clockwise donut rings (concentric Down/Up for Network) + 2×2 system ring grid flyout.
+  3. **Gauge** — 180° instrument-cluster gauges with white needles + performance dashboard flyout.
+  4. **Terminal** — Monospace CRT-green/amber/red readout + `$ netspeedbar --details` block-bar flyout.
+  5. **Liquid Glass** — Wavy liquid-filled rounded tanks + frosted dual-wave network flyout.
+  6. **Heat Map** — 4×4 cold-blue-to-hot-red thermal grid + 8×2 thermal tiles & 48-second history strips flyout.
+  7. **Bento** — Solid alert-colored number tiles + warm-cream (`#F1EDE4`) asymmetric light bento card flyout with Ubuntu-orange accent.
+  8. **Stacked Area** — Task-Manager-style User/System/Disk I/O stacked area charts with alert outlines.
+  9. **LED Meter** — Retro stereo segmented LED columns climbing green → amber → red with peak-hold markers.
+  10. **Orbit** — Ultra-compact single concentric 270° open-ring glyph (outer CPU, middle RAM, inner Network) + overview flyout.
+  11. **Classic (v1)** — Original minimalist two-line / one-line network speed readout for full v1 backwards compatibility.
+- **3 Display Modes** — `Resource Monitor` (CPU + RAM + Net/Disk strip), `Net Speed Only` (classic `↑`/`↓`), and `Compact Pill` (single compact badge).
+- **Native ARM64 & x86_64 Support** — Builds natively for both `aarch64-pc-windows-msvc` (Snapdragon X / Copilot+ PCs) and `x86_64-pc-windows-msvc` (Intel / AMD64), with dual-architecture GitHub Actions CI.
 
 ---
 
-## Measured Footprint (`aarch64-pc-windows-msvc`)
+## Compute & Battery Efficiency
 
-| Metric | Target Budget | Measured (`v0.1.0`) |
-| --- | --- | --- |
-| **Executable Size** | &le; 1.5 MB | **279,040 bytes (~272 KB)** |
-| **Time to First Paint** | &le; 150 ms | **21.39 ms** |
-| **Private Memory (`--stats`)** | &le; 6 MB | **2,740–2,748 KB (~2.68 MB)** |
-| **Steady-State Tick Allocations** | 0 / tick | **0 across 1,000 ticks** |
-| **Idle CPU (`--stats`)** | &le; 0.1% of 1 core | **0.0000%** |
-| **Architecture** | Native ARM64 | **`AA64 machine (ARM64)`** |
+NetSpeedBar v2 keeps the same strict low-overhead engineering discipline as v1:
 
----
-
-## Installation
-
-1. Download `netspeedbar.exe` (or `NetSpeedBar-0.1.0-arm64.zip`) from the [**Releases**](https://github.com/a-lalit/NetSpeedBar/releases) page.
-2. Place `netspeedbar.exe` in any folder and run it — no installer, runtime, or administrator privileges required.
-   > **SmartScreen note:** Because the binary is currently unsigned, Windows SmartScreen may show a prompt on first run. Click **More info** &rarr; **Run anyway** (or verify the SHA-256 checksum from the release assets).
-3. Right-click the speed readout on the taskbar to change units, layout, offset, adapter, autostart, or **Exit**.
+- **100% Pure Rust + Official `windows` Crate Only** — No WebView, no Electron/Tauri, no GUI framework, no async runtime, no worker threads, and zero extra third-party crates.
+- **0 Heap Allocations per Steady-State Tick** — All formatting (`StackStr<N>`), 48-second rolling history (`RingHistory<48>`), anti-aliased 2D rendering, and text draw commands (`TextCmdList`) operate strictly on stack/pre-allocated buffers. Verified by counting-allocator tests (`tests/zero_alloc.rs` and `src/main.rs`).
+- **Measured Pure-Rust Render Cost** — `0.447 ms/tick` average across all 11 taskbar styles (`< 0.05%` of 1 CPU core at 1 Hz); flyout renders only while open (`0 ms` when closed).
+- **EcoQoS & Event-Driven Pause** — Runs on efficiency cores (`PROCESS_POWER_THROTTLING_EXECUTION_SPEED`), uses `SetCoalescableTimer` (`100 ms` tolerance), scopes `EVENT_OBJECT_LOCATIONCHANGE` strictly to `Shell_TrayWnd`'s thread, and stops its timer completely when fullscreen, locked, display-off, or suspended.
 
 ---
 
 ## Configuration
 
-Settings are saved atomically to `%APPDATA%\NetSpeedBar\config.toml`:
+Settings are saved atomically to `%APPDATA%\NetSpeedBar\config.toml` (fully backwards-compatible with v1 configs):
 
 ```toml
 # NetSpeedBar configuration
-units = "bytes"      # "bytes" or "bits"
-layout = "two_line"  # "two_line" or "single_line"
-adapter = "auto"     # "auto", "luid:0x...", "name:Wi-Fi", or "index:<number>"
-offset_dip = 8       # 0..=200
-smoothing = 0.00     # 0.00..=0.90
+units = "bytes"             # "bytes" or "bits"
+layout = "two_line"         # "two_line" or "single_line"
+adapter = "auto"            # "auto", "luid:0x...", "name:Wi-Fi", or "index:<number>"
+offset_dip = 8              # 0..=200
+smoothing = 0.00            # 0.00..=0.90
+style = "pulse"             # "pulse", "rings", "gauge", "terminal", "liquid_glass",
+                            # "heat_map", "bento", "stacked_area", "led_meter", "orbit", "classic"
+display_mode = "resource"   # "resource", "net_only", or "compact"
 ```
-
-Corrupted, partial, or unknown configuration entries safely fall back to defaults. Unexpected panics write a one-line diagnostic to `%APPDATA%\NetSpeedBar\crash.log`.
 
 ---
 
@@ -95,8 +78,11 @@ Corrupted, partial, or unknown configuration entries safely fall back to default
 # Log startup paint time, CPU%, working set, private bytes, handles, and GDI/USER objects
 .\netspeedbar.exe --stats [--stats-interval <sec>] [--stats-count <n>]
 
-# Render an off-screen preview BMP for any DPI, theme, or taskbar height
-.\netspeedbar.exe --render-test preview.bmp --backend gdi --theme dark --dpi 96 --taskbar-dip 32
+# Render an off-screen taskbar preview BMP for any style, mode, DPI, or theme
+.\netspeedbar.exe --render-test preview.bmp --style pulse --mode resource --theme dark --dpi 96 --taskbar-dip 48
+
+# Render an off-screen flyout popover preview BMP for any style
+.\netspeedbar.exe --flyout-test flyout.bmp --style bento --theme dark --dpi 96
 ```
 
 ---
@@ -105,33 +91,45 @@ Corrupted, partial, or unknown configuration entries safely fall back to default
 
 ```text
 src/
-├── main.rs       Entry point, single-instance mutex, panic hook, CLI flags, zero-alloc test
-├── window.rs     Win32 message loop, layered HWND, MeterCore change-only redraw, --stats
-├── taskbar.rs    Event-driven taskbar placement, thread-scoped WinEvent hooks, fullscreen/auto-hide
-├── layout.rs     Pure-Rust DPI/taskbar-height scaling & placement math (unit-tested)
-├── render.rs     Renderer trait + GdiRenderer (default, 2.68 MB) & D2dRenderer, Win11 theme reader
-├── sampler.rs    Read-only IP Helper (GetIfTable2/GetIfEntry2) + NotifyIpInterfaceChange wakeup
-├── rate.rs       Pure-Rust delta/elapsed rate math, reset/wrap protection, Auto filter (unit-tested)
-├── format.rs     Zero-allocation StackStr<32> speed & total formatters (unit-tested)
-├── power.rs      EcoQoS, SetCoalescableTimer, session lock / display-off / suspend pause rules
-├── menu.rs       Right-click popup menu & lazy callback tooltip (TTN_GETDISPINFOW)
-├── config.rs     Zero-dependency TOML config parser & atomic writer (unit-tested)
-├── autostart.rs  HKCU\Software\Microsoft\Windows\CurrentVersion\Run toggle
-└── error.rs      Lightweight Result / AppError enum (no unwrap/expect in production)
+├── lib.rs         Pure-Rust library exports (#![forbid(unsafe_code)] modules)
+├── main.rs        Entry point, single-instance mutex, panic hook, CLI flags, zero-alloc test
+├── window.rs      Win32 message loop, layered HWND, MeterCore, flyout toggle, --stats
+├── flyout.rs      Click-to-open Win32 layered popup window (NetSpeedBarFlyout)
+├── draw.rs        Pure-Rust premultiplied BGRA anti-aliased 2D renderer for all 10 styles + Classic
+├── theme.rs       10 Figma style palettes + Classic, alert thresholds, thermal heat-map ramp
+├── resources.rs   Pure-Rust CPU (user/sys split), RAM, Disk trackers & zero-alloc stack formatters
+├── history.rs     Zero-allocation 48-second RingHistory<48> & ResourceHistory
+├── sys_sampler.rs Read-only Win32 CPU/RAM/Disk sampler (ARM64 & x86_64)
+├── render.rs      GdiRenderer (default), D2dRenderer, GdiTextOverlay, Win11 theme reader
+├── taskbar.rs     Event-driven taskbar placement, thread-scoped WinEvent hooks, fullscreen/auto-hide
+├── layout.rs      Pure-Rust DPI/taskbar-height scaling & flyout anchor placement math
+├── sampler.rs     Read-only IP Helper (GetIfTable2/GetIfEntry2) + NotifyIpInterfaceChange wakeup
+├── rate.rs        Pure-Rust delta/elapsed rate math, reset/wrap protection, Auto filter
+├── format.rs      Zero-allocation StackStr<N> speed & total formatters
+├── power.rs       EcoQoS, SetCoalescableTimer, session lock / display-off / suspend pause rules
+├── menu.rs        Right-click context menu (Style/Mode/Units/Layout/Adapter) & rich hover tooltip
+├── config.rs      Zero-dependency TOML config parser & atomic writer
+├── autostart.rs   HKCU\Software\Microsoft\Windows\CurrentVersion\Run toggle
+└── error.rs       Lightweight Result / AppError enum (no unwrap/expect in production)
 ```
 
 ---
 
-## Building from Source
+## Building from Source (ARM64 & x86_64)
 
-Requires the native Windows ARM64 Rust toolchain (`aarch64-pc-windows-msvc`), Visual Studio 2022 Build Tools (MSVC ARM64), and Windows 11 SDK:
+Requires Rust stable (`1.85+` / Edition 2024), Visual Studio 2022 Build Tools (MSVC for ARM64 and/or x64), and Windows 11 SDK:
 
 ```powershell
-rustc -vV   # confirm host: aarch64-pc-windows-msvc
+# ARM64 (Snapdragon X / Copilot+ PC)
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
-cargo build --release
+cargo clippy --target aarch64-pc-windows-msvc --all-targets -- -D warnings
+cargo test --target aarch64-pc-windows-msvc
+cargo build --release --target aarch64-pc-windows-msvc
+
+# x86_64 (Intel / AMD64)
+cargo clippy --target x86_64-pc-windows-msvc --all-targets -- -D warnings
+cargo test --target x86_64-pc-windows-msvc
+cargo build --release --target x86_64-pc-windows-msvc
 ```
 
 ---

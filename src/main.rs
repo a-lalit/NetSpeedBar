@@ -3,15 +3,21 @@
 
 mod autostart;
 mod config;
+mod draw;
 mod error;
+mod flyout;
 mod format;
+mod history;
 mod layout;
 mod menu;
 mod power;
 mod rate;
 mod render;
+mod resources;
 mod sampler;
+mod sys_sampler;
 mod taskbar;
+mod theme;
 mod window;
 
 use std::io::Write;
@@ -27,12 +33,20 @@ use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
 use windows::core::w;
 
 use config::AppConfig;
+use draw::{FLYOUT_HEIGHT_DIP, FLYOUT_WIDTH_DIP, TextCmdList, render_resource_flyout};
 use error::{AppError, Result};
 use format::{UnitMode, format_speed};
+use history::ResourceHistory;
 use layout::compute_layout_metrics;
 use rate::{RateTracker, is_auto_eligible};
-use render::{D2dRenderer, GdiRenderer, Renderer, TaskbarTheme, write_preview_bmp};
+use render::{
+    D2dRenderer, DibSurface, GdiRenderer, GdiTextOverlay, Renderer, TaskbarTheme, write_preview_bmp,
+};
+use resources::{DiskSnapshot, DisplayMode, MemorySnapshot, ResourceSnapshot};
 use sampler::{AdapterSampler, AdapterSelection, IpHelperSampler};
+use sys_sampler::SystemSampler;
+use sys_sampler::Win32SystemSampler;
+use theme::StyleTheme;
 use window::{StatsConfig, selection_from_config};
 
 #[derive(Clone, Copy)]
@@ -86,8 +100,11 @@ struct CliOptions {
     adapter_index: Option<u32>,
     count: Option<u32>,
     render_test: Option<PathBuf>,
+    flyout_test: Option<PathBuf>,
     backend: BackendChoice,
     theme: Option<TaskbarTheme>,
+    style: Option<StyleTheme>,
+    display_mode: Option<DisplayMode>,
     dpi: u32,
     taskbar_dip: i32,
     two_line: bool,
@@ -111,8 +128,11 @@ fn parse_args() -> Result<CliOptions> {
         adapter_index: None,
         count: None,
         render_test: None,
+        flyout_test: None,
         backend: BackendChoice::Gdi,
         theme: None,
+        style: None,
+        display_mode: None,
         dpi: 96,
         taskbar_dip: 48,
         two_line: true,
@@ -173,6 +193,30 @@ fn parse_args() -> Result<CliOptions> {
                     .ok_or(AppError::InvalidArg("--render-test requires a BMP path"))?;
                 opts.render_test = Some(PathBuf::from(val));
             }
+            "--flyout-test" => {
+                let val = args
+                    .next()
+                    .ok_or(AppError::InvalidArg("--flyout-test requires a BMP path"))?;
+                opts.flyout_test = Some(PathBuf::from(val));
+            }
+            "--style" => {
+                let val = args
+                    .next()
+                    .ok_or(AppError::InvalidArg("--style requires a style key"))?;
+                let parsed = StyleTheme::from_key(&val).ok_or(AppError::InvalidArg(
+                    "--style must be pulse|rings|gauge|terminal|liquid_glass|heat_map|bento|stacked_area|led_meter|orbit|classic",
+                ))?;
+                opts.style = Some(parsed);
+            }
+            "--mode" => {
+                let val = args
+                    .next()
+                    .ok_or(AppError::InvalidArg("--mode requires a display mode"))?;
+                let parsed = DisplayMode::from_key(&val).ok_or(AppError::InvalidArg(
+                    "--mode must be resource_monitor|net_speed|compact_pill",
+                ))?;
+                opts.display_mode = Some(parsed);
+            }
             "--backend" => {
                 let val = args
                     .next()
@@ -224,6 +268,41 @@ fn make_renderer(choice: BackendChoice) -> Result<Box<dyn Renderer>> {
     }
 }
 
+fn demo_snapshot_and_history() -> (ResourceSnapshot, ResourceHistory) {
+    let snap = ResourceSnapshot {
+        cpu_pct: 42.0,
+        cpu_user_pct: 28.0,
+        cpu_system_pct: 14.0,
+        memory: MemorySnapshot::from_totals(16 * 1024 * 1024 * 1024, 6 * 1024 * 1024 * 1024),
+        disk: DiskSnapshot {
+            activity_pct: 18.0,
+            read_bps: 12_400_000.0,
+            write_bps: 3_200_000.0,
+            volume_used_bytes: 215 * 1024 * 1024 * 1024,
+            volume_total_bytes: 512 * 1024 * 1024 * 1024,
+            volume_used_pct: 42.0,
+        },
+        net_up_bps: 1_450_000.0,
+        net_down_bps: 12_400_000.0,
+        net_total_in_bytes: 1_850_000_000,
+        net_total_out_bytes: 420_000_000,
+    };
+    let mut hist = ResourceHistory::new();
+    for i in 0..40 {
+        let wave = ((i as f32 * 0.35).sin() * 22.0 + 44.0).clamp(6.0, 94.0);
+        hist.push_sample(
+            wave,
+            wave * 0.68,
+            wave * 0.32,
+            58.0 + ((i as f32 * 0.15).cos() * 6.0),
+            16.0 + ((i % 7) as f32 * 3.0),
+            (6_000_000.0 + ((f64::from(i) * 0.4).sin() * 4_500_000.0)).max(250_000.0),
+            (900_000.0 + ((f64::from(i) * 0.3).cos() * 500_000.0)).max(80_000.0),
+        );
+    }
+    (snap, hist)
+}
+
 fn run_list_adapters() -> Result<()> {
     let mut sampler = IpHelperSampler::new(AdapterSelection::Auto)?;
     let mut adapters = sampler.list_all_adapters()?;
@@ -261,6 +340,7 @@ fn run_cli(opts: &CliOptions) -> Result<()> {
         None => AdapterSelection::Auto,
     };
     let mut sampler = IpHelperSampler::new(selection)?;
+    let mut sys_sampler = Win32SystemSampler::new();
     let unit = if opts.bits {
         UnitMode::Bits
     } else {
@@ -268,7 +348,7 @@ fn run_cli(opts: &CliOptions) -> Result<()> {
     };
 
     println!(
-        "Monitoring {} adapter(s):",
+        "Monitoring {} adapter(s) + CPU/RAM/Disk:",
         sampler.selected_adapters().len()
     );
     for a in sampler.selected_adapters() {
@@ -276,6 +356,8 @@ fn run_cli(opts: &CliOptions) -> Result<()> {
     }
 
     let mut tracker = RateTracker::new(0.0);
+    let mut cpu_tracker = resources::CpuTracker::new();
+    let mut disk_tracker = resources::DiskTracker::new();
     let mut samples = Vec::with_capacity(16);
     let mut prev_tick = Instant::now();
     let mut ticks_done = 0u32;
@@ -288,9 +370,21 @@ fn run_cli(opts: &CliOptions) -> Result<()> {
         prev_tick = now;
 
         let snap = tracker.update(&samples, elapsed);
+        let cpu = cpu_tracker.update(sys_sampler.sample_cpu());
+        let mem = sys_sampler.sample_memory();
+        let disk = disk_tracker.update(sys_sampler.sample_disk(), elapsed.as_secs_f64());
+
         let up = format_speed(snap.up_bps, unit);
         let down = format_speed(snap.down_bps, unit);
-        writeln!(stdout, "↑ {:<12}  ↓ {:<12}", up.as_str(), down.as_str())?;
+        writeln!(
+            stdout,
+            "CPU {:>4.0}%  RAM {:>4.0}%  DSK {:>4.0}%  ↑ {:<12}  ↓ {:<12}",
+            cpu.total_pct,
+            mem.used_pct,
+            disk.activity_pct,
+            up.as_str(),
+            down.as_str()
+        )?;
         stdout.flush()?;
 
         ticks_done += 1;
@@ -309,25 +403,67 @@ fn run_render_test(path: &Path, opts: &CliOptions) -> Result<()> {
     let mut renderer = make_renderer(opts.backend)?;
     let backend_name = renderer.name();
     let theme = opts.theme.unwrap_or_else(render::read_taskbar_theme);
+    let style = opts.style.unwrap_or(StyleTheme::Pulse);
+    let mode = opts.display_mode.unwrap_or(DisplayMode::ResourceMonitor);
     let taskbar_px = (opts.taskbar_dip * opts.dpi as i32 + 48) / 96;
     let metrics = compute_layout_metrics(taskbar_px, opts.dpi, opts.two_line);
-    let (units, up_sample, down_sample) = if opts.bits {
-        (UnitMode::Bits, "↑ 99.2 Mbps", "↓ 148 Mbps")
+    let units = if opts.bits {
+        UnitMode::Bits
     } else {
-        (UnitMode::Bytes, "↑ 12.4 MB/s", "↓ 148 MB/s")
+        UnitMode::Bytes
     };
-    let surface = renderer.render(up_sample, down_sample, metrics, theme, units)?;
+    let (snap, hist) = demo_snapshot_and_history();
+    let surface = renderer.render(metrics, theme, style, mode, units, &snap, &hist)?;
     write_preview_bmp(path, surface, theme)?;
     println!(
-        "Rendered {} ({}x{}, dpi={}, taskbar_dip={}, font_px={}, mode={:?}, theme={:?}) -> {}",
+        "Rendered {} ({}x{}, style={}, mode={}, dpi={}, theme={:?}) -> {}",
         backend_name,
         surface.width,
         surface.height,
+        style.as_key(),
+        mode.as_key(),
         metrics.dpi,
-        opts.taskbar_dip,
-        metrics.font_size_px,
-        metrics.mode,
         theme,
+        path.display()
+    );
+    Ok(())
+}
+
+fn run_flyout_test(path: &Path, opts: &CliOptions) -> Result<()> {
+    let dpi = opts.dpi.max(96);
+    let w = (FLYOUT_WIDTH_DIP * dpi as i32 + 48) / 96;
+    let h = (FLYOUT_HEIGHT_DIP * dpi as i32 + 48) / 96;
+    let theme = opts.theme.unwrap_or_else(render::read_taskbar_theme);
+    let style = opts.style.unwrap_or(StyleTheme::Pulse);
+    let units = if opts.bits {
+        UnitMode::Bits
+    } else {
+        UnitMode::Bytes
+    };
+    let (snap, hist) = demo_snapshot_and_history();
+    let mut surface = DibSurface::new(w, h)?;
+    let mut cmds = TextCmdList::new();
+    let mut overlay = GdiTextOverlay::new();
+    render_resource_flyout(
+        surface.pixels_mut(),
+        w,
+        h,
+        dpi,
+        style,
+        theme.is_light(),
+        units,
+        &snap,
+        &hist,
+        &mut cmds,
+    );
+    overlay.composite_cmds(&mut surface, cmds.as_slice())?;
+    write_preview_bmp(path, &surface, theme)?;
+    println!(
+        "Rendered flyout ({}x{}, style={}, dpi={}) -> {}",
+        w,
+        h,
+        style.as_key(),
+        dpi,
         path.display()
     );
     Ok(())
@@ -342,17 +478,31 @@ fn run_measure_memory(start_wall: Instant, opts: &CliOptions) -> Result<()> {
         None => AdapterSelection::Auto,
     };
     let sampler = IpHelperSampler::new(selection)?;
+    let sys_sampler = Win32SystemSampler::new();
     let mut cfg = AppConfig::default();
     if opts.bits {
         cfg.units = UnitMode::Bits;
+    }
+    if let Some(style) = opts.style {
+        cfg.style = style;
+    }
+    if let Some(mode) = opts.display_mode {
+        cfg.display_mode = mode;
     }
     let stats_cfg = StatsConfig {
         enabled: false,
         interval_secs: 60,
         max_reports: None,
     };
-    let _hwnd =
-        window::create_and_start_live_window(renderer, sampler, cfg, None, start_wall, &stats_cfg)?;
+    let _hwnd = window::create_and_start_live_window(
+        renderer,
+        sampler,
+        sys_sampler,
+        cfg,
+        None,
+        start_wall,
+        &stats_cfg,
+    )?;
 
     let mut pmc = PROCESS_MEMORY_COUNTERS_EX::default();
     let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
@@ -392,7 +542,7 @@ fn run() -> Result<()> {
     let opts = parse_args()?;
     if opts.help {
         println!(
-            "netspeedbar (Phase 5)\n  --list-adapters\n  --cli [--bits] [--adapter <idx>] [--count <n>]\n  --render-test <out.bmp> [--backend d2d|gdi] [--theme dark|light] [--dpi <96|144|192>] [--taskbar-dip <32|48>] [--single-line]\n  --measure-memory [--backend d2d|gdi]\n  --stats [--stats-interval <sec>] [--stats-count <n>] [--bits] [--adapter <idx>]"
+            "netspeedbar v2.0.0 (ARM64 & x86_64)\n  --list-adapters\n  --cli [--bits] [--adapter <idx>] [--count <n>]\n  --render-test <out.bmp> [--style <pulse|rings|gauge|terminal|liquid_glass|heat_map|bento|stacked_area|led_meter|orbit|classic>] [--mode <resource_monitor|net_speed|compact_pill>] [--backend d2d|gdi] [--theme dark|light] [--dpi <96|144|192>] [--taskbar-dip <32|48>] [--single-line]\n  --flyout-test <out.bmp> [--style <...>] [--theme dark|light] [--dpi <96|144|192>]\n  --measure-memory [--backend d2d|gdi] [--style <...>]\n  --stats [--stats-interval <sec>] [--stats-count <n>] [--bits] [--adapter <idx>]"
         );
         return Ok(());
     }
@@ -405,12 +555,14 @@ fn run() -> Result<()> {
     if let Some(ref bmp_path) = opts.render_test {
         return run_render_test(bmp_path, &opts);
     }
+    if let Some(ref bmp_path) = opts.flyout_test {
+        return run_flyout_test(bmp_path, &opts);
+    }
     if opts.measure_memory {
         return run_measure_memory(start_wall, &opts);
     }
 
     let Some(_instance_guard) = acquire_single_instance() else {
-        // Second instance exits quietly without error.
         return Ok(());
     };
 
@@ -426,12 +578,19 @@ fn run() -> Result<()> {
     if !opts.two_line {
         cfg.two_lines = false;
     }
+    if let Some(style) = opts.style {
+        cfg.style = style;
+    }
+    if let Some(mode) = opts.display_mode {
+        cfg.display_mode = mode;
+    }
     if let Some(idx) = opts.adapter_index {
         cfg.adapter = config::ConfigAdapter::Index(idx);
     }
 
     let renderer = make_renderer(opts.backend)?;
     let sampler = IpHelperSampler::new(selection_from_config(&cfg.adapter))?;
+    let sys_sampler = Win32SystemSampler::new();
     let stats_cfg = StatsConfig {
         enabled: opts.stats,
         interval_secs: opts.stats_interval,
@@ -440,6 +599,7 @@ fn run() -> Result<()> {
     let _hwnd = window::create_and_start_live_window(
         renderer,
         sampler,
+        sys_sampler,
         cfg,
         config_path,
         start_wall,
@@ -465,7 +625,9 @@ mod zero_alloc_tests {
     use crate::error::Result;
     use crate::format::UnitMode;
     use crate::rate::{AdapterInfo, IF_TYPE_IEEE80211, InterfaceSample};
+    use crate::resources::{CpuTimesRaw, DiskCountersRaw, MemorySnapshot};
     use crate::sampler::AdapterSampler;
+    use crate::sys_sampler::SystemSampler;
     use crate::window::MeterCore;
 
     thread_local! {
@@ -536,6 +698,36 @@ mod zero_alloc_tests {
         }
     }
 
+    struct SteadyFakeSysSampler {
+        tick: u64,
+    }
+
+    impl SystemSampler for SteadyFakeSysSampler {
+        fn sample_cpu(&mut self) -> CpuTimesRaw {
+            self.tick += 1;
+            CpuTimesRaw {
+                idle_100ns: self.tick * 6_000_000,
+                kernel_100ns: self.tick * 7_500_000,
+                user_100ns: self.tick * 2_500_000,
+            }
+        }
+
+        fn sample_memory(&mut self) -> MemorySnapshot {
+            MemorySnapshot::from_totals(16 * 1024 * 1024 * 1024, 6 * 1024 * 1024 * 1024)
+        }
+
+        fn sample_disk(&mut self) -> DiskCountersRaw {
+            DiskCountersRaw {
+                bytes_read: self.tick * 2_000_000,
+                bytes_written: self.tick * 500_000,
+                busy_time_100ns: self.tick * 1_500_000,
+                has_io_counters: true,
+                volume_used_bytes: 200 * 1024 * 1024 * 1024,
+                volume_total_bytes: 512 * 1024 * 1024 * 1024,
+            }
+        }
+    }
+
     #[test]
     fn zero_heap_allocations_across_1000_steady_ticks() {
         let mut sampler = SteadyFakeSampler {
@@ -552,20 +744,24 @@ mod zero_alloc_tests {
             }],
             tick: 0,
         };
+        let mut sys_sampler = SteadyFakeSysSampler { tick: 0 };
         let mut core = MeterCore::new(UnitMode::Bytes, 0.0);
 
-        // Warm up baseline tick before measuring steady-state allocations.
-        assert!(core.tick(&mut sampler, Duration::from_secs(1)).is_ok());
+        assert!(
+            core.tick(&mut sampler, &mut sys_sampler, Duration::from_secs(1))
+                .is_ok()
+        );
 
-        // Warm up TLS cells before enabling counting.
         ALLOC_COUNT.with(|c| c.set(0));
         COUNTING_ACTIVE.with(|a| a.set(true));
 
         let mut wide_up = [0u16; 32];
         let mut wide_down = [0u16; 32];
         for _ in 0..1000 {
-            assert!(core.tick(&mut sampler, Duration::from_secs(1)).is_ok());
-            // Also exercise UTF-16 encoding into stack buffers as done during rendering.
+            assert!(
+                core.tick(&mut sampler, &mut sys_sampler, Duration::from_secs(1))
+                    .is_ok()
+            );
             for (n, ch) in core.up_str().encode_utf16().enumerate() {
                 wide_up[n] = ch;
             }

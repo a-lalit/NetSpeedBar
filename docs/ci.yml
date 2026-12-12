@@ -7,21 +7,37 @@ on:
     branches: [main]
 
 jobs:
-  build-arm64:
-    runs-on: windows-11-arm
+  build:
+    name: Build & Test (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+          - arch: x64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-pc-windows-msvc
+          targets: ${{ matrix.target }}
           components: clippy, rustfmt
-      - name: Verify host triple
+      - name: Verify host & target toolchain
         run: rustc -vV
       - name: Format check
         run: cargo fmt --check
       - name: Clippy check
-        run: cargo clippy --all-targets -- -D warnings
-      - name: Unit tests
-        run: cargo test
+        run: cargo clippy --target ${{ matrix.target }} --all-targets -- -D warnings
+      - name: Unit & zero-allocation tests
+        run: cargo test --target ${{ matrix.target }}
       - name: Release build
-        run: cargo build --release --target aarch64-pc-windows-msvc
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Upload release binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: netspeedbar-${{ matrix.arch }}
+          path: target/${{ matrix.target }}/release/netspeedbar.exe

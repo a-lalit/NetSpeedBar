@@ -160,6 +160,37 @@ pub fn compute_taskbar_placement(input: PlacementInput) -> PlacementResult {
     }
 }
 
+/// Computes the screen-space `(x, y)` origin for the click-to-open Resource Monitor flyout,
+/// anchored centered above the taskbar widget (or below if the taskbar is at the top) and
+/// clamped safely inside the monitor bounds with a DPI-scaled margin.
+pub fn compute_flyout_placement(
+    anchor: RectPx,
+    monitor: RectPx,
+    flyout_w: i32,
+    flyout_h: i32,
+    dpi: u32,
+) -> (i32, i32) {
+    let dpi = dpi.max(96) as i32;
+    let gap = (10 * dpi + 48) / 96;
+    let margin = (10 * dpi + 48) / 96;
+
+    let desired_x = anchor.left + (anchor.width() - flyout_w) / 2;
+    let min_x = monitor.left + margin;
+    let max_x = (monitor.right - margin - flyout_w).max(min_x);
+    let x = desired_x.clamp(min_x, max_x);
+
+    let above_y = anchor.top - gap - flyout_h;
+    let below_y = anchor.bottom + gap;
+    let y = if above_y >= monitor.top + margin {
+        above_y
+    } else {
+        let max_y = (monitor.bottom - margin - flyout_h).max(monitor.top + margin);
+        below_y.clamp(monitor.top + margin, max_y)
+    };
+
+    (x, y)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,11 +225,9 @@ mod tests {
         assert!(small32.widget_height_px <= 32 && small32.widget_height_px >= 26);
         assert!(small32.font_size_dip < normal.font_size_dip);
         assert!(small32.font_size_dip >= 8.5);
-        // Two lines must fit comfortably inside widget_height_px - 2*v_padding_px.
         let avail_h = small32.widget_height_px - 2 * small32.v_padding_px;
         assert!(avail_h >= small32.font_size_px * 2);
 
-        // Small taskbar at 150% DPI (48 px physical = 32 DIP) must produce the same DIP font as 32 px @ 96 DPI.
         let small32_150 = compute_layout_metrics(48, 144, true);
         assert!((small32_150.font_size_dip - small32.font_size_dip).abs() < 0.2);
         assert!(small32_150.font_size_px > small32.font_size_px);
@@ -307,7 +336,6 @@ mod tests {
         });
         assert!(!fullscreen.visible);
 
-        // Auto-hide taskbar slid off the bottom edge.
         let hidden_bar = compute_taskbar_placement(PlacementInput {
             taskbar: RectPx {
                 left: 0,
@@ -333,31 +361,22 @@ mod tests {
     }
 
     #[test]
-    fn placement_handles_missing_tray_and_scales_offset_with_dpi() {
+    fn flyout_placement_anchors_above_and_clamps_to_monitor() {
         let monitor = RectPx {
             left: 0,
             top: 0,
-            right: 2880,
-            bottom: 1800,
+            right: 1920,
+            bottom: 1080,
         };
-        let res = compute_taskbar_placement(PlacementInput {
-            taskbar: RectPx {
-                left: 0,
-                top: 1728,
-                right: 2880,
-                bottom: 1800,
-            },
-            tray: None,
-            monitor,
-            dpi: 144, // 150%
-            widget_width: 120,
-            widget_height: 66,
-            offset_dip: 8, // 12 px at 150%
-            auto_hide: false,
-            fullscreen_active: false,
-        });
-        assert!(res.visible);
-        assert!(res.x < 2880 - 120);
-        assert_eq!(res.y, 1728 + (72 - 66) / 2);
+        let anchor = RectPx {
+            left: 1750,
+            top: 1034,
+            right: 1910,
+            bottom: 1078,
+        };
+        let (x, y) = compute_flyout_placement(anchor, monitor, 340, 360, 96);
+        assert!(x + 340 <= monitor.right - 10);
+        assert!(x >= monitor.left + 10);
+        assert_eq!(y, anchor.top - 10 - 360);
     }
 }

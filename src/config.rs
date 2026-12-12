@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 
 use crate::error::Result;
 use crate::format::UnitMode;
+use crate::resources::DisplayMode;
+use crate::theme::StyleTheme;
 
 pub const DEFAULT_OFFSET_DIP: i32 = 8;
 
@@ -22,6 +24,8 @@ pub struct AppConfig {
     pub adapter: ConfigAdapter,
     pub offset_dip: i32,
     pub smoothing: f64,
+    pub style: StyleTheme,
+    pub display_mode: DisplayMode,
 }
 
 impl Default for AppConfig {
@@ -32,6 +36,8 @@ impl Default for AppConfig {
             adapter: ConfigAdapter::Auto,
             offset_dip: DEFAULT_OFFSET_DIP,
             smoothing: 0.0,
+            style: StyleTheme::Pulse,
+            display_mode: DisplayMode::ResourceMonitor,
         }
     }
 }
@@ -104,6 +110,16 @@ impl AppConfig {
                         cfg.smoothing = alpha.clamp(0.0, 0.90);
                     }
                 }
+                "style" | "theme" => {
+                    if let Some(style) = StyleTheme::from_key(val) {
+                        cfg.style = style;
+                    }
+                }
+                "display_mode" | "mode" => {
+                    if let Some(mode) = DisplayMode::from_key(val) {
+                        cfg.display_mode = mode;
+                    }
+                }
                 _ => {}
             }
         }
@@ -126,8 +142,10 @@ impl AppConfig {
             ConfigAdapter::Luid(luid) => format!("luid:0x{luid:016x}"),
             ConfigAdapter::Name(name) => format!("name:{name}"),
         };
+        let style_str = self.style.as_key();
+        let mode_str = self.display_mode.as_key();
         format!(
-            "# NetSpeedBar configuration\nunits = \"{units_str}\"\nlayout = \"{layout_str}\"\nadapter = \"{adapter_line}\"\noffset_dip = {}\nsmoothing = {:.2}\n",
+            "# NetSpeedBar v2 configuration\nunits = \"{units_str}\"\nlayout = \"{layout_str}\"\nadapter = \"{adapter_line}\"\noffset_dip = {}\nsmoothing = {:.2}\nstyle = \"{style_str}\"\ndisplay_mode = \"{mode_str}\"\n",
             self.offset_dip.clamp(0, 200),
             self.smoothing.clamp(0.0, 0.90),
         )
@@ -180,6 +198,8 @@ mod tests {
         assert_eq!(def.adapter, ConfigAdapter::Auto);
         assert_eq!(def.offset_dip, 8);
         assert_eq!(def.smoothing, 0.0);
+        assert_eq!(def.style, StyleTheme::Pulse);
+        assert_eq!(def.display_mode, DisplayMode::ResourceMonitor);
 
         let parsed = AppConfig::parse(
             r#"
@@ -189,6 +209,8 @@ layout = "single_line"
 adapter = "index:5"
 offset_dip = 16
 smoothing = 0.25
+style = "liquid_glass"
+display_mode = "compact_pill"
 "#,
         );
         assert_eq!(parsed.units, UnitMode::Bits);
@@ -196,6 +218,8 @@ smoothing = 0.25
         assert_eq!(parsed.adapter, ConfigAdapter::Index(5));
         assert_eq!(parsed.offset_dip, 16);
         assert!((parsed.smoothing - 0.25).abs() < 1e-9);
+        assert_eq!(parsed.style, StyleTheme::LiquidGlass);
+        assert_eq!(parsed.display_mode, DisplayMode::CompactPill);
     }
 
     #[test]
@@ -206,6 +230,8 @@ smoothing = 0.25
             adapter: ConfigAdapter::Index(12),
             offset_dip: 24,
             smoothing: 0.35,
+            style: StyleTheme::Orbit,
+            display_mode: DisplayMode::NetSpeedOnly,
         };
         let serialized = cfg.to_toml_string();
         let reparsed = AppConfig::parse(&serialized);
@@ -214,6 +240,8 @@ smoothing = 0.25
         assert_eq!(reparsed.adapter, cfg.adapter);
         assert_eq!(reparsed.offset_dip, cfg.offset_dip);
         assert!((reparsed.smoothing - cfg.smoothing).abs() < 1e-6);
+        assert_eq!(reparsed.style, cfg.style);
+        assert_eq!(reparsed.display_mode, cfg.display_mode);
     }
 
     #[test]
@@ -224,6 +252,7 @@ unknown_key = "hello"
 units = "bits"
 offset_dip = 9999
 smoothing = 5.5
+style = "invalid_theme"
 "#,
         );
         assert_eq!(partial.units, UnitMode::Bits);
@@ -231,6 +260,7 @@ smoothing = 5.5
         assert_eq!(partial.adapter, ConfigAdapter::Auto);
         assert_eq!(partial.offset_dip, 200);
         assert!((partial.smoothing - 0.90).abs() < 1e-9);
+        assert_eq!(partial.style, StyleTheme::Pulse);
 
         let negative = AppConfig::parse("offset_dip = -50\nsmoothing = NaN\n");
         assert_eq!(negative.offset_dip, 0);
@@ -261,18 +291,21 @@ smoothing = 5.5
             adapter: ConfigAdapter::Index(7),
             offset_dip: 14,
             smoothing: 0.2,
+            style: StyleTheme::Bento,
+            display_mode: DisplayMode::ResourceMonitor,
         };
         assert!(cfg.save_atomic_to_path(&path).is_ok());
         let loaded = AppConfig::load_from_path(&path);
         assert_eq!(loaded, cfg);
 
-        // Overwrite existing file atomically with persistent LUID selection.
         let cfg2 = AppConfig {
             units: UnitMode::Bytes,
             two_lines: true,
             adapter: ConfigAdapter::Luid(0x0006_0000_0100_0000),
             offset_dip: 10,
             smoothing: 0.0,
+            style: StyleTheme::Terminal,
+            display_mode: DisplayMode::CompactPill,
         };
         assert!(cfg2.save_atomic_to_path(&path).is_ok());
         let loaded2 = AppConfig::load_from_path(&path);

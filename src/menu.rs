@@ -17,7 +17,10 @@ use windows::core::{PCWSTR, PWSTR, w};
 use crate::config::{AppConfig, ConfigAdapter};
 use crate::format::{UnitMode, format_total_bytes};
 use crate::rate::AdapterInfo;
+use crate::resources::{DisplayMode, ResourceSnapshot, format_gb_pair, format_pct};
+use crate::theme::StyleTheme;
 
+const CMD_TOGGLE_FLYOUT: u32 = 1000;
 const CMD_UNITS_BYTES: u32 = 1001;
 const CMD_UNITS_BITS: u32 = 1002;
 const CMD_LAYOUT_TWO_LINE: u32 = 1003;
@@ -25,15 +28,25 @@ const CMD_LAYOUT_SINGLE_LINE: u32 = 1004;
 const CMD_AUTOSTART: u32 = 1005;
 const CMD_RELOAD_CONFIG: u32 = 1006;
 const CMD_EXIT: u32 = 1007;
+
+const CMD_MODE_RESOURCE: u32 = 1050;
+const CMD_MODE_NET_ONLY: u32 = 1051;
+const CMD_MODE_COMPACT: u32 = 1052;
+
 const CMD_OFFSET_0: u32 = 1100;
 const CMD_OFFSET_8: u32 = 1101;
 const CMD_OFFSET_16: u32 = 1102;
 const CMD_OFFSET_24: u32 = 1103;
 const CMD_OFFSET_32: u32 = 1104;
+
+const CMD_STYLE_BASE: u32 = 1200;
 const CMD_ADAPTER_AUTO: u32 = 2000;
 const CMD_ADAPTER_BASE: u32 = 2001;
 
 pub enum MenuAction {
+    ToggleFlyout,
+    SetStyle(StyleTheme),
+    SetDisplayMode(DisplayMode),
     SetUnits(UnitMode),
     SetTwoLines(bool),
     SetOffset(i32),
@@ -72,7 +85,57 @@ pub fn show_context_menu(
     };
     let main_menu = MenuGuard(menu_handle);
 
-    // SAFETY: Creating Units submenu; attached to main_menu on AppendMenuW.
+    // SAFETY: Creating Theme Style submenu.
+    let Ok(style_handle) = (unsafe { CreateMenu() }) else {
+        return None;
+    };
+    let style_menu = MenuGuard(style_handle);
+    for (idx, theme) in StyleTheme::ALL.iter().enumerate() {
+        let flag = if cfg.style == *theme {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        };
+        let wide = to_wide_z(theme.display_name());
+        // SAFETY: Appending style option with valid null-terminated UTF-16 label.
+        let _ = unsafe {
+            AppendMenuW(
+                style_menu.0,
+                MF_STRING | flag,
+                (CMD_STYLE_BASE + idx as u32) as usize,
+                PCWSTR(wide.as_ptr()),
+            )
+        };
+    }
+
+    // SAFETY: Creating Display Mode submenu.
+    let Ok(mode_handle) = (unsafe { CreateMenu() }) else {
+        return None;
+    };
+    let mode_menu = MenuGuard(mode_handle);
+    for (cmd_id, mode) in [
+        (CMD_MODE_RESOURCE, DisplayMode::ResourceMonitor),
+        (CMD_MODE_NET_ONLY, DisplayMode::NetSpeedOnly),
+        (CMD_MODE_COMPACT, DisplayMode::CompactPill),
+    ] {
+        let flag = if cfg.display_mode == mode {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        };
+        let wide = to_wide_z(mode.display_name());
+        // SAFETY: Appending display mode radio item to owned `mode_menu`.
+        let _ = unsafe {
+            AppendMenuW(
+                mode_menu.0,
+                MF_STRING | flag,
+                cmd_id as usize,
+                PCWSTR(wide.as_ptr()),
+            )
+        };
+    }
+
+    // SAFETY: Creating Units submenu.
     let Ok(units_handle) = (unsafe { CreateMenu() }) else {
         return None;
     };
@@ -185,6 +248,7 @@ pub fn show_context_menu(
         };
     }
 
+    // SAFETY: Creating Tray Offset submenu.
     let Ok(offset_handle) = (unsafe { CreateMenu() }) else {
         return None;
     };
@@ -215,6 +279,30 @@ pub fn show_context_menu(
 
     // SAFETY: Attaching submenus and top-level items to `main_menu`; ownership of submenus transfers on AppendMenuW.
     unsafe {
+        let _ = AppendMenuW(
+            main_menu.0,
+            MF_STRING,
+            CMD_TOGGLE_FLYOUT as usize,
+            w!("Open Resource Monitor"),
+        );
+        let _ = AppendMenuW(main_menu.0, MF_SEPARATOR, 0, PCWSTR::null());
+
+        let _ = AppendMenuW(
+            main_menu.0,
+            MF_POPUP,
+            style_menu.0.0 as usize,
+            w!("Theme Style"),
+        );
+        std::mem::forget(style_menu);
+
+        let _ = AppendMenuW(
+            main_menu.0,
+            MF_POPUP,
+            mode_menu.0.0 as usize,
+            w!("Display Mode"),
+        );
+        std::mem::forget(mode_menu);
+
         let _ = AppendMenuW(main_menu.0, MF_POPUP, units_menu.0.0 as usize, w!("Units"));
         std::mem::forget(units_menu);
 
@@ -280,8 +368,17 @@ pub fn show_context_menu(
     let _ = unsafe { PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0)) };
 
     let cmd = selected.0 as u32;
+    if cmd >= CMD_STYLE_BASE && cmd < CMD_STYLE_BASE + StyleTheme::ALL.len() as u32 {
+        let idx = (cmd - CMD_STYLE_BASE) as usize;
+        return Some(MenuAction::SetStyle(StyleTheme::ALL[idx]));
+    }
+
     match cmd {
         0 => None,
+        CMD_TOGGLE_FLYOUT => Some(MenuAction::ToggleFlyout),
+        CMD_MODE_RESOURCE => Some(MenuAction::SetDisplayMode(DisplayMode::ResourceMonitor)),
+        CMD_MODE_NET_ONLY => Some(MenuAction::SetDisplayMode(DisplayMode::NetSpeedOnly)),
+        CMD_MODE_COMPACT => Some(MenuAction::SetDisplayMode(DisplayMode::CompactPill)),
         CMD_UNITS_BYTES => Some(MenuAction::SetUnits(UnitMode::Bytes)),
         CMD_UNITS_BITS => Some(MenuAction::SetUnits(UnitMode::Bits)),
         CMD_LAYOUT_TWO_LINE => Some(MenuAction::SetTwoLines(true)),
@@ -304,7 +401,7 @@ pub fn show_context_menu(
 
 pub struct TooltipWindow {
     hwnd: HWND,
-    wide_buf: [u16; 256],
+    wide_buf: [u16; 320],
 }
 
 impl TooltipWindow {
@@ -344,7 +441,7 @@ impl TooltipWindow {
             ..Default::default()
         };
 
-        // SAFETY: Registering callback tooltip tool and enabling multiline width (400 px).
+        // SAFETY: Registering callback tooltip tool and enabling multiline width (420 px).
         unsafe {
             let _ = SendMessageW(
                 tt_hwnd,
@@ -358,13 +455,13 @@ impl TooltipWindow {
                 tt_hwnd,
                 TTM_SETMAXTIPWIDTH,
                 Some(WPARAM(0)),
-                Some(LPARAM(400)),
+                Some(LPARAM(420)),
             );
         }
 
         Some(Self {
             hwnd: tt_hwnd,
-            wide_buf: [0; 256],
+            wide_buf: [0; 320],
         })
     }
 
@@ -372,15 +469,30 @@ impl TooltipWindow {
         &mut self,
         disp_info: &mut NMTTDISPINFOW,
         adapters: &[AdapterInfo],
-        total_up_bytes: u64,
-        total_down_bytes: u64,
+        snap: &ResourceSnapshot,
+        style: StyleTheme,
     ) {
-        let up_tot = format_total_bytes(total_up_bytes);
-        let dn_tot = format_total_bytes(total_down_bytes);
+        let up_tot = format_total_bytes(snap.net_total_out_bytes);
+        let dn_tot = format_total_bytes(snap.net_total_in_bytes);
+        let cpu_s = format_pct(snap.cpu_pct);
+        let ram_s = format_pct(snap.memory.used_pct);
+        let ram_gb = format_gb_pair(snap.memory.used_bytes, snap.memory.total_bytes);
+        let dsk_s = format_pct(snap.disk.activity_pct);
 
-        let mut text = String::with_capacity(128);
+        let mut text = String::with_capacity(200);
+        text.push_str("NetSpeedBar v2 [");
+        text.push_str(style.display_name());
+        text.push_str("] — Click for Resource Monitor\r\nCPU: ");
+        text.push_str(cpu_s.as_str());
+        text.push_str("  |  RAM: ");
+        text.push_str(ram_s.as_str());
+        text.push_str(" (");
+        text.push_str(ram_gb.as_str());
+        text.push_str(")  |  Disk: ");
+        text.push_str(dsk_s.as_str());
+        text.push_str("\r\nAdapter: ");
         if adapters.is_empty() {
-            text.push_str("No active adapter");
+            text.push_str("None");
         } else {
             for (i, a) in adapters.iter().enumerate() {
                 if i > 0 {
