@@ -62,6 +62,7 @@ impl Drop for WtsSessionGuard {
 pub struct PowerWatcher {
     hwnd: HWND,
     timer_running: bool,
+    interval_ms: u32,
     pause: PauseState,
     _display_guard: Option<PowerNotifyGuard>,
     _wts_guard: Option<WtsSessionGuard>,
@@ -90,6 +91,7 @@ impl PowerWatcher {
         Self {
             hwnd,
             timer_running: false,
+            interval_ms: SAMPLE_INTERVAL_MS,
             pause: PauseState::default(),
             _display_guard: display_guard,
             _wts_guard: wts_guard,
@@ -120,6 +122,19 @@ impl PowerWatcher {
         self.reconcile_timer()
     }
 
+    /// Updates the sampling interval, restarting the coalescable timer when active.
+    pub fn set_interval_ms(&mut self, interval_ms: u32) {
+        let interval_ms = interval_ms.clamp(250, 10_000);
+        if interval_ms == self.interval_ms {
+            return;
+        }
+        self.interval_ms = interval_ms;
+        if self.timer_running {
+            self.stop_timer();
+            let _ = self.reconcile_timer();
+        }
+    }
+
     pub fn stop_timer(&mut self) {
         if self.timer_running {
             // SAFETY: Killing our own sampling timer if active.
@@ -137,7 +152,7 @@ impl PowerWatcher {
                 SetCoalescableTimer(
                     Some(self.hwnd),
                     SAMPLE_TIMER_ID,
-                    SAMPLE_INTERVAL_MS,
+                    self.interval_ms,
                     None,
                     SAMPLE_TOLERANCE_MS,
                 )

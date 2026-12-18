@@ -248,6 +248,19 @@ impl DiskTracker {
     }
 }
 
+/// Session-cumulative network statistics for tooltip/menu display.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SessionStats {
+    pub elapsed_secs: f64,
+    pub avg_down_bps: f64,
+    pub avg_up_bps: f64,
+    pub peak_down_bps: f64,
+    pub peak_up_bps: f64,
+    pub peak_total_bps: f64,
+    pub total_in_bytes: u64,
+    pub total_out_bytes: u64,
+}
+
 /// Complete real-time resource snapshot passed to both taskbar strip and flyout renderers.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ResourceSnapshot {
@@ -306,6 +319,7 @@ pub fn format_gb_pair(used_bytes: u64, total_bytes: u64) -> StackStr<32> {
 }
 
 /// Formats compact `"CPU 42%  RAM 61%"` into a stack buffer with zero heap allocations.
+#[allow(dead_code)]
 pub fn format_cpu_ram_line(cpu_pct: f32, ram_pct: f32) -> StackStr<32> {
     let mut out = StackStr::<32>::empty();
     out.push_bytes(b"CPU ");

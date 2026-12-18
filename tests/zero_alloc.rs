@@ -6,17 +6,17 @@ use std::cell::Cell;
 use std::time::Instant;
 
 use netspeedbar::draw::{
-    FLYOUT_HEIGHT_DIP, FLYOUT_WIDTH_DIP, TextCmdList, render_resource_flyout, render_taskbar_strip,
-    taskbar_widget_size,
+    FLYOUT_HEIGHT_DIP, FLYOUT_WIDTH_DIP, FlyoutView, TextCmdList, render_resource_flyout,
+    render_taskbar_strip, taskbar_widget_size,
 };
 use netspeedbar::format::UnitMode;
 use netspeedbar::history::ResourceHistory;
 use netspeedbar::layout::compute_layout_metrics;
 use netspeedbar::resources::{
     CpuTimesRaw, CpuTracker, DiskCountersRaw, DiskTracker, DisplayMode, MemorySnapshot,
-    ResourceSnapshot,
+    ResourceSnapshot, SessionStats,
 };
-use netspeedbar::theme::StyleTheme;
+use netspeedbar::theme::{StyleOptions, StyleTheme};
 
 struct CountingAlloc;
 
@@ -48,11 +48,12 @@ unsafe impl GlobalAlloc for CountingAlloc {
 }
 
 #[test]
-fn zero_heap_allocations_across_all_11_styles_steady_state() {
+fn zero_heap_allocations_across_all_styles_steady_state() {
     let mut cpu_tracker = CpuTracker::new();
     let mut disk_tracker = DiskTracker::new();
     let mut history = ResourceHistory::new();
     let mut cmds = TextCmdList::new();
+    let options = StyleOptions::default();
     let metrics = compute_layout_metrics(48, 96, true);
 
     // Pre-allocate persistent pixel buffers (mirroring the single persistent DIB in Win32).
@@ -169,6 +170,7 @@ fn zero_heap_allocations_across_all_11_styles_steady_state() {
             UnitMode::Bytes,
             &snap,
             &history,
+            options,
             &mut cmds,
         );
     }
@@ -196,6 +198,25 @@ fn zero_heap_allocations_across_all_11_styles_steady_state() {
         net_total_out_bytes: 54_000_000,
     };
 
+    let session = SessionStats {
+        elapsed_secs: 120.0,
+        avg_down_bps: snap.net_down_bps,
+        avg_up_bps: snap.net_up_bps,
+        peak_down_bps: snap.net_down_bps * 2.0,
+        peak_up_bps: snap.net_up_bps * 2.0,
+        peak_total_bps: (snap.net_down_bps + snap.net_up_bps) * 2.0,
+        total_in_bytes: snap.net_total_in_bytes,
+        total_out_bytes: snap.net_total_out_bytes,
+    };
+    let flyout_view = FlyoutView {
+        snap: &snap,
+        history: &history,
+        session,
+        adapters: &[],
+        rates: &[],
+        options,
+    };
+
     let t_fly = Instant::now();
     for tick in 0..110usize {
         let style = StyleTheme::ALL[tick % StyleTheme::ALL.len()];
@@ -207,8 +228,7 @@ fn zero_heap_allocations_across_all_11_styles_steady_state() {
             style,
             false,
             UnitMode::Bytes,
-            &snap,
-            &history,
+            &flyout_view,
             &mut cmds,
         );
     }
@@ -219,10 +239,10 @@ fn zero_heap_allocations_across_all_11_styles_steady_state() {
 
     assert_eq!(
         allocs, 0,
-        "Expected 0 heap allocations across 110 steady-state ticks (10x all 11 styles), got {allocs}"
+        "Expected 0 heap allocations across 110 steady-state ticks (10x all styles), got {allocs}"
     );
     eprintln!(
-        "Taskbar steady-state (110 ticks, all 11 styles): {:?} total ({:.3} ms/tick) | Flyout (110 renders): {:?} total ({:.3} ms/render) | 0 heap allocations",
+        "Taskbar steady-state (110 ticks, all styles): {:?} total ({:.3} ms/tick) | Flyout (110 renders): {:?} total ({:.3} ms/render) | 0 heap allocations",
         bar_elapsed,
         bar_elapsed.as_secs_f64() * 1000.0 / 110.0,
         fly_elapsed,

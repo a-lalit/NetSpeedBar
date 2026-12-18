@@ -9,7 +9,7 @@
   <p>
     <img src="https://img.shields.io/badge/Windows%2011-ARM64%20%26%20x64-0078D4?style=flat-square&logo=windows11&logoColor=white" alt="Windows 11 ARM64 and x64" />
     <img src="https://img.shields.io/badge/Rust-Pure%20Win32-DEA584?style=flat-square&logo=rust&logoColor=black" alt="Pure Rust" />
-    <img src="https://img.shields.io/badge/Themes-10%20Styles%20%2B%20Classic-8B5CF6?style=flat-square" alt="10 Themes plus Classic" />
+    <img src="https://img.shields.io/badge/Themes-14%20Styles%20%2B%20Classic-8B5CF6?style=flat-square" alt="14 Themes plus Classic" />
     <img src="https://img.shields.io/badge/Tick%20Allocs-0-2EA043?style=flat-square" alt="Zero Tick Allocations" />
     <img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License" />
   </p>
@@ -17,10 +17,17 @@
 
 ---
 
+## What's New in v2.1.0
+
+- **4 New Themes** — `aurora`, `waveform`, `hud`, and `spectrum` join the existing 10 concepts + Classic (15 total), all rendered with the same zero-allocation primitives.
+- **Session Statistics & Per-Adapter Breakdown** — The flyout footer now shows session elapsed time, total ↓/↑ bytes, average and peak speeds, plus the top active adapters; "Reset session stats" is in the right-click menu.
+- **New Config & Menu Controls** — `refresh_ms` (250–10,000), `animate`, `accent` (`#RRGGBB`), `opacity` (20–100), and `show_cpu`/`show_ram`/`show_disk` toggles; Refresh Interval submenu and checkable "Animate history" in the menu.
+- **Renderer Performance** — Dirty-frame tracking skips unchanged strip/flyout renders, cached chrome, integer pixel blending, O(1) history normalization, and lazy per-style series fills. Strip render cost held at ~`0.33 ms` average across all 15 styles.
+
 ## What's New in v2.0.0
 
-- **Full-Fledged Resource Monitor (Taskbar Strip + Click-to-Open Flyout)** — Monitors live **CPU** (total + user/system split via `GetSystemTimes`), **RAM** (`GlobalMemoryStatusEx`), **Network** (`↑`/`↓` throughput + session totals via `GetIfTable2`/`GetIfEntry2`), and **Disk** (I/O activity % + read/write throughput via `IOCTL_DISK_PERFORMANCE` + `C:` volume usage via `GetDiskFreeSpaceExW`). Left-click the taskbar strip to toggle a live-updating `348×380 DIP` layered flyout popover anchored above the widget.
-- **All 10 Figma Theme Concepts (+ Classic v1)** — Switch instantly from the right-click **Theme Style** menu or `config.toml`:
+- **Full-Fledged Resource Monitor (Taskbar Strip + Click-to-Open Flyout)** — Monitors live **CPU** (total + user/system split via `GetSystemTimes`), **RAM** (`GlobalMemoryStatusEx`), **Network** (`↑`/`↓` throughput + session totals via `GetIfTable2`/`GetIfEntry2`), and **Disk** (I/O activity % + read/write throughput via `IOCTL_DISK_PERFORMANCE` + `C:` volume usage via `GetDiskFreeSpaceExW`). Left-click the taskbar strip to toggle a live-updating `348×460 DIP` layered flyout popover anchored above the widget, including session totals/averages/peaks and a per-adapter breakdown.
+- **All 14 Figma Theme Concepts (+ Classic v1)** — Switch instantly from the right-click **Theme Style** menu or `config.toml`:
   1. **Pulse** — Rolling sparklines (CPU traffic-light, Memory green, Network fixed blue `#60A5FA`) + expanded trend card flyout.
   2. **Rings** — Clockwise donut rings (concentric Down/Up for Network) + 2×2 system ring grid flyout.
   3. **Gauge** — 180° instrument-cluster gauges with white needles + performance dashboard flyout.
@@ -31,7 +38,11 @@
   8. **Stacked Area** — Task-Manager-style User/System/Disk I/O stacked area charts with alert outlines.
   9. **LED Meter** — Retro stereo segmented LED columns climbing green → amber → red with peak-hold markers.
   10. **Orbit** — Ultra-compact single concentric 270° open-ring glyph (outer CPU, middle RAM, inner Network) + overview flyout.
-  11. **Classic (v1)** — Original minimalist two-line / one-line network speed readout for full v1 backwards compatibility.
+  11. **Aurora** — Flowing network ribbon with CPU/RAM micro-bars and dual up/down traces.
+  12. **Waveform** — Oscilloscope grid with cyan down / green up history traces.
+  13. **HUD** — Tactical 270° target rings for CPU/RAM/Net with center pip.
+  14. **Spectrum** — Five frequency-band utilization bars (CPU/RAM/Disk/Down/Up).
+  15. **Classic (v1)** — Original minimalist two-line / one-line network speed readout for full v1 backwards compatibility.
 - **3 Display Modes** — `Resource Monitor` (CPU + RAM + Net/Disk strip), `Net Speed Only` (classic `↑`/`↓`), and `Compact Pill` (single compact badge).
 - **Native ARM64 & x86_64 Support** — Builds natively for both `aarch64-pc-windows-msvc` (Snapdragon X / Copilot+ PCs) and `x86_64-pc-windows-msvc` (Intel / AMD64), with dual-architecture GitHub Actions CI.
 
@@ -43,7 +54,7 @@ NetSpeedBar v2 keeps the same strict low-overhead engineering discipline as v1:
 
 - **100% Pure Rust + Official `windows` Crate Only** — No WebView, no Electron/Tauri, no GUI framework, no async runtime, no worker threads, and zero extra third-party crates.
 - **0 Heap Allocations per Steady-State Tick** — All formatting (`StackStr<N>`), 48-second rolling history (`RingHistory<48>`), anti-aliased 2D rendering, and text draw commands (`TextCmdList`) operate strictly on stack/pre-allocated buffers. Verified by counting-allocator tests (`tests/zero_alloc.rs` and `src/main.rs`).
-- **Measured Pure-Rust Render Cost** — `0.447 ms/tick` average across all 11 taskbar styles (`< 0.05%` of 1 CPU core at 1 Hz); flyout renders only while open (`0 ms` when closed).
+- **Measured Pure-Rust Render Cost** — `~0.33 ms/tick` average across all 15 taskbar styles (`< 0.05%` of 1 CPU core at 1 Hz); flyout renders only while open and skips unchanged frames (`0 ms` when closed).
 - **EcoQoS & Event-Driven Pause** — Runs on efficiency cores (`PROCESS_POWER_THROTTLING_EXECUTION_SPEED`), uses `SetCoalescableTimer` (`100 ms` tolerance), scopes `EVENT_OBJECT_LOCATIONCHANGE` strictly to `Shell_TrayWnd`'s thread, and stops its timer completely when fullscreen, locked, display-off, or suspended.
 
 ---
@@ -60,8 +71,16 @@ adapter = "auto"            # "auto", "luid:0x...", "name:Wi-Fi", or "index:<num
 offset_dip = 8              # 0..=200
 smoothing = 0.00            # 0.00..=0.90
 style = "pulse"             # "pulse", "rings", "gauge", "terminal", "liquid_glass",
-                            # "heat_map", "bento", "stacked_area", "led_meter", "orbit", "classic"
+                            # "heat_map", "bento", "stacked_area", "led_meter", "orbit",
+                            # "aurora", "waveform", "hud", "spectrum", "classic"
 display_mode = "resource"   # "resource", "net_only", or "compact"
+refresh_ms = 1000            # 250..=10000 (1000 default, 2000/5000 for low power)
+animate = true               # animated strip history (data-change driven)
+accent = "#RRGGBB"           # optional accent override, e.g. "#22D3EE"
+opacity = 100                # 20..=100 surface opacity percent
+show_cpu = true              # metric visibility toggles
+show_ram = true
+show_disk = true
 ```
 
 ---
@@ -95,8 +114,8 @@ src/
 ├── main.rs        Entry point, single-instance mutex, panic hook, CLI flags, zero-alloc test
 ├── window.rs      Win32 message loop, layered HWND, MeterCore, flyout toggle, --stats
 ├── flyout.rs      Click-to-open Win32 layered popup window (NetSpeedBarFlyout)
-├── draw.rs        Pure-Rust premultiplied BGRA anti-aliased 2D renderer for all 10 styles + Classic
-├── theme.rs       10 Figma style palettes + Classic, alert thresholds, thermal heat-map ramp
+├── draw.rs        Pure-Rust premultiplied BGRA anti-aliased 2D renderer for all 14 styles + Classic
+├── theme.rs       14 Figma style palettes + Classic, alert thresholds, thermal heat-map ramp
 ├── resources.rs   Pure-Rust CPU (user/sys split), RAM, Disk trackers & zero-alloc stack formatters
 ├── history.rs     Zero-allocation 48-second RingHistory<48> & ResourceHistory
 ├── sys_sampler.rs Read-only Win32 CPU/RAM/Disk sampler (ARM64 & x86_64)

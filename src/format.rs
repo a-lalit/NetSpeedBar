@@ -171,6 +171,39 @@ pub fn format_total_bytes(bytes: u64) -> StackStr<32> {
     format_scaled_value(bytes as f64, 1024.0, &TOTAL_UNITS)
 }
 
+/// Formats session elapsed time compactly as `42s`, `12m04s`, or `1h02m`.
+pub fn format_elapsed_secs(secs: f64) -> StackStr<16> {
+    let mut out = StackStr::<16>::empty();
+    let total = if secs.is_finite() && secs > 0.0 {
+        secs as u64
+    } else {
+        0
+    };
+    if total >= 3600 {
+        push_u64(&mut out, total / 3600);
+        out.push_byte(b'h');
+        let mins = (total % 3600) / 60;
+        if mins < 10 {
+            out.push_byte(b'0');
+        }
+        push_u64(&mut out, mins);
+        out.push_byte(b'm');
+    } else if total >= 60 {
+        push_u64(&mut out, total / 60);
+        out.push_byte(b'm');
+        let secs_left = total % 60;
+        if secs_left < 10 {
+            out.push_byte(b'0');
+        }
+        push_u64(&mut out, secs_left);
+        out.push_byte(b's');
+    } else {
+        push_u64(&mut out, total);
+        out.push_byte(b's');
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

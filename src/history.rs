@@ -8,6 +8,7 @@ pub struct RingHistory<const N: usize> {
     buf: [f32; N],
     head: usize,
     len: usize,
+    max: f32,
 }
 
 impl<const N: usize> Default for RingHistory<N> {
@@ -22,6 +23,7 @@ impl<const N: usize> RingHistory<N> {
             buf: [0.0; N],
             head: 0,
             len: 0,
+            max: 0.0,
         }
     }
 
@@ -30,10 +32,23 @@ impl<const N: usize> RingHistory<N> {
             return;
         }
         let v = if value.is_finite() { value } else { 0.0 };
+        let evicting_peak =
+            self.len == N && self.max > 0.0 && self.buf[self.head].to_bits() == self.max.to_bits();
         self.buf[self.head] = v;
         self.head = (self.head + 1) % N;
         if self.len < N {
             self.len += 1;
+        }
+        if evicting_peak {
+            let mut m = 0.0f32;
+            for &sample in &self.buf {
+                if sample > m {
+                    m = sample;
+                }
+            }
+            self.max = m;
+        } else if v > self.max {
+            self.max = v;
         }
     }
 
@@ -64,15 +79,8 @@ impl<const N: usize> RingHistory<N> {
         }
     }
 
-    pub fn max_value(&self) -> f32 {
-        let mut m = 0.0f32;
-        for i in 0..self.len {
-            let v = self.get(i);
-            if v > m {
-                m = v;
-            }
-        }
-        m
+    pub const fn max_value(&self) -> f32 {
+        self.max
     }
 
     #[allow(dead_code)]
@@ -80,6 +88,40 @@ impl<const N: usize> RingHistory<N> {
         self.buf = [0.0; N];
         self.head = 0;
         self.len = 0;
+        self.max = 0.0;
+    }
+}
+
+/// Chronological snapshot of every history stream used for render dirty-checking.
+/// Stored as fixed arrays so comparisons stay allocation-free and O(1) per sample.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HistorySignature {
+    pub cpu_pct: [f32; HISTORY_LEN],
+    pub cpu_user_pct: [f32; HISTORY_LEN],
+    pub cpu_sys_pct: [f32; HISTORY_LEN],
+    pub ram_pct: [f32; HISTORY_LEN],
+    pub disk_pct: [f32; HISTORY_LEN],
+    pub net_down_bps: [f32; HISTORY_LEN],
+    pub net_up_bps: [f32; HISTORY_LEN],
+}
+
+impl HistorySignature {
+    pub const fn new() -> Self {
+        Self {
+            cpu_pct: [0.0; HISTORY_LEN],
+            cpu_user_pct: [0.0; HISTORY_LEN],
+            cpu_sys_pct: [0.0; HISTORY_LEN],
+            ram_pct: [0.0; HISTORY_LEN],
+            disk_pct: [0.0; HISTORY_LEN],
+            net_down_bps: [0.0; HISTORY_LEN],
+            net_up_bps: [0.0; HISTORY_LEN],
+        }
+    }
+}
+
+impl Default for HistorySignature {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -139,6 +181,22 @@ impl ResourceHistory {
         (self.net_up_bps.get(idx) / peak).clamp(0.0, 1.0)
     }
 
+    /// Returns a chronological, allocation-free signature of all history streams.
+    /// Two signatures compare equal only when every stored sample is identical.
+    pub fn signature(&self) -> HistorySignature {
+        let mut sig = HistorySignature::new();
+        for i in 0..HISTORY_LEN {
+            sig.cpu_pct[i] = self.cpu_pct.get(i);
+            sig.cpu_user_pct[i] = self.cpu_user_pct.get(i);
+            sig.cpu_sys_pct[i] = self.cpu_sys_pct.get(i);
+            sig.ram_pct[i] = self.ram_pct.get(i);
+            sig.disk_pct[i] = self.disk_pct.get(i);
+            sig.net_down_bps[i] = self.net_down_bps.get(i);
+            sig.net_up_bps[i] = self.net_up_bps.get(i);
+        }
+        sig
+    }
+
     #[allow(dead_code)]
     pub fn clear(&mut self) {
         self.cpu_pct.clear();
@@ -191,5 +249,53 @@ mod tests {
         rh.push_sample(42.0, 28.0, 14.0, 61.0, 18.0, 524_288.0, 131_072.0);
         assert!((rh.net_down_norm(0) - 0.5).abs() < 1e-4);
         assert!((rh.net_up_norm(0) - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn ring_max_tracks_eviction_without_rescanning_every_push() {
+        let mut h = RingHistory::<4>::new();
+        h.push(1.0);
+        h.push(9.0);
+        h.push(2.0);
+        h.push(3.0);
+        assert_eq!(h.max_value(), 9.0);
+        h.push(4.0); // evicts 1.0; peak remains
+        assert_eq!(h.max_value(), 9.0);
+        h.push(5.0); // evicts 9.0; peak must drop to 5.0
+        assert_eq!(h.max_value(), 5.0);
+        h.push(0.0); // evicts 2.0; peak remains
+        assert_eq!(h.max_value(), 5.0);
+        h.push(8.0); // evicts 3.0; new peak
+        assert_eq!(h.max_value(), 8.0);
+    }
+
+    #[test]
+    fn signature_is_chronological_and_stable_for_identical_samples() {
+        let mut a = ResourceHistory::new();
+        let mut b = ResourceHistory::new();
+        for i in 0..HISTORY_LEN + 4 {
+            let v = (i % 7) as f32;
+            a.push_sample(
+                v,
+                v + 1.0,
+                v + 2.0,
+                v + 3.0,
+                v + 4.0,
+                f64::from(v) * 10.0,
+                f64::from(v) * 20.0,
+            );
+            b.push_sample(
+                v,
+                v + 1.0,
+                v + 2.0,
+                v + 3.0,
+                v + 4.0,
+                f64::from(v) * 10.0,
+                f64::from(v) * 20.0,
+            );
+        }
+        assert_eq!(a.signature(), b.signature());
+        b.push_sample(99.0, 1.0, 2.0, 3.0, 4.0, 10.0, 20.0);
+        assert_ne!(a.signature(), b.signature());
     }
 }

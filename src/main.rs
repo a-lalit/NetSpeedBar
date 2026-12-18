@@ -33,20 +33,20 @@ use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
 use windows::core::w;
 
 use config::AppConfig;
-use draw::{FLYOUT_HEIGHT_DIP, FLYOUT_WIDTH_DIP, TextCmdList, render_resource_flyout};
+use draw::{FLYOUT_HEIGHT_DIP, FLYOUT_WIDTH_DIP, FlyoutView, TextCmdList, render_resource_flyout};
 use error::{AppError, Result};
 use format::{UnitMode, format_speed};
 use history::ResourceHistory;
-use layout::compute_layout_metrics;
-use rate::{RateTracker, is_auto_eligible};
+use layout::{LayoutMetrics, compute_layout_metrics};
+use rate::{AdapterInfo, AdapterRate, RateTracker, is_auto_eligible};
 use render::{
     D2dRenderer, DibSurface, GdiRenderer, GdiTextOverlay, Renderer, TaskbarTheme, write_preview_bmp,
 };
-use resources::{DiskSnapshot, DisplayMode, MemorySnapshot, ResourceSnapshot};
+use resources::{DiskSnapshot, DisplayMode, MemorySnapshot, ResourceSnapshot, SessionStats};
 use sampler::{AdapterSampler, AdapterSelection, IpHelperSampler};
 use sys_sampler::SystemSampler;
 use sys_sampler::Win32SystemSampler;
-use theme::StyleTheme;
+use theme::{StyleOptions, StyleTheme};
 use window::{StatsConfig, selection_from_config};
 
 #[derive(Clone, Copy)]
@@ -101,6 +101,7 @@ struct CliOptions {
     count: Option<u32>,
     render_test: Option<PathBuf>,
     flyout_test: Option<PathBuf>,
+    bench_render: bool,
     backend: BackendChoice,
     theme: Option<TaskbarTheme>,
     style: Option<StyleTheme>,
@@ -129,6 +130,7 @@ fn parse_args() -> Result<CliOptions> {
         count: None,
         render_test: None,
         flyout_test: None,
+        bench_render: false,
         backend: BackendChoice::Gdi,
         theme: None,
         style: None,
@@ -199,6 +201,7 @@ fn parse_args() -> Result<CliOptions> {
                     .ok_or(AppError::InvalidArg("--flyout-test requires a BMP path"))?;
                 opts.flyout_test = Some(PathBuf::from(val));
             }
+            "--bench-render" => opts.bench_render = true,
             "--style" => {
                 let val = args
                     .next()
@@ -301,6 +304,67 @@ fn demo_snapshot_and_history() -> (ResourceSnapshot, ResourceHistory) {
         );
     }
     (snap, hist)
+}
+
+fn demo_session_stats() -> SessionStats {
+    SessionStats {
+        elapsed_secs: 754.0,
+        avg_down_bps: 8_200_000.0,
+        avg_up_bps: 1_100_000.0,
+        peak_down_bps: 84_000_000.0,
+        peak_up_bps: 12_000_000.0,
+        peak_total_bps: 92_000_000.0,
+        total_in_bytes: 6_180_000_000,
+        total_out_bytes: 828_000_000,
+    }
+}
+
+fn demo_adapters() -> Vec<AdapterInfo> {
+    vec![
+        AdapterInfo {
+            luid: 0x11,
+            index: 7,
+            name: String::from("Wi-Fi"),
+            description: String::from("Demo Wi-Fi"),
+            if_type: 71,
+            oper_status_up: true,
+            is_loopback: false,
+            is_tunnel: false,
+            is_hardware: true,
+        },
+        AdapterInfo {
+            luid: 0x22,
+            index: 12,
+            name: String::from("Ethernet"),
+            description: String::from("Demo Ethernet"),
+            if_type: 6,
+            oper_status_up: true,
+            is_loopback: false,
+            is_tunnel: false,
+            is_hardware: true,
+        },
+    ]
+}
+
+fn demo_adapter_rates() -> Vec<AdapterRate> {
+    vec![
+        AdapterRate {
+            luid: 0x11,
+            down_bps: 10_400_000.0,
+            up_bps: 1_250_000.0,
+            total_in_bytes: 5_900_000_000,
+            total_out_bytes: 790_000_000,
+            peak_total_bps: 88_000_000.0,
+        },
+        AdapterRate {
+            luid: 0x22,
+            down_bps: 2_000_000.0,
+            up_bps: 200_000.0,
+            total_in_bytes: 280_000_000,
+            total_out_bytes: 38_000_000,
+            peak_total_bps: 12_000_000.0,
+        },
+    ]
 }
 
 fn run_list_adapters() -> Result<()> {
@@ -413,7 +477,16 @@ fn run_render_test(path: &Path, opts: &CliOptions) -> Result<()> {
         UnitMode::Bytes
     };
     let (snap, hist) = demo_snapshot_and_history();
-    let surface = renderer.render(metrics, theme, style, mode, units, &snap, &hist)?;
+    let surface = renderer.render(
+        metrics,
+        theme,
+        style,
+        mode,
+        units,
+        StyleOptions::default(),
+        &snap,
+        &hist,
+    )?;
     write_preview_bmp(path, surface, theme)?;
     println!(
         "Rendered {} ({}x{}, style={}, mode={}, dpi={}, theme={:?}) -> {}",
@@ -441,6 +514,17 @@ fn run_flyout_test(path: &Path, opts: &CliOptions) -> Result<()> {
         UnitMode::Bytes
     };
     let (snap, hist) = demo_snapshot_and_history();
+    let session = demo_session_stats();
+    let adapters = demo_adapters();
+    let rates = demo_adapter_rates();
+    let view = FlyoutView {
+        snap: &snap,
+        history: &hist,
+        session,
+        adapters: &adapters,
+        rates: &rates,
+        options: StyleOptions::default(),
+    };
     let mut surface = DibSurface::new(w, h)?;
     let mut cmds = TextCmdList::new();
     let mut overlay = GdiTextOverlay::new();
@@ -452,8 +536,7 @@ fn run_flyout_test(path: &Path, opts: &CliOptions) -> Result<()> {
         style,
         theme.is_light(),
         units,
-        &snap,
-        &hist,
+        &view,
         &mut cmds,
     );
     overlay.composite_cmds(&mut surface, cmds.as_slice())?;
@@ -465,6 +548,165 @@ fn run_flyout_test(path: &Path, opts: &CliOptions) -> Result<()> {
         style.as_key(),
         dpi,
         path.display()
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bench_style_render(
+    renderer: &mut dyn Renderer,
+    style: StyleTheme,
+    metrics: LayoutMetrics,
+    theme: TaskbarTheme,
+    mode: DisplayMode,
+    units: UnitMode,
+    snap: &ResourceSnapshot,
+    hist: &ResourceHistory,
+    iterations: u32,
+) -> Result<(f64, f64)> {
+    let options = StyleOptions::default();
+    let session = demo_session_stats();
+    let adapters = demo_adapters();
+    let rates = demo_adapter_rates();
+    let flyout_view = FlyoutView {
+        snap,
+        history: hist,
+        session,
+        adapters: &adapters,
+        rates: &rates,
+        options,
+    };
+
+    // Warm up renderer caches, fonts, and surfaces outside the timed region.
+    let _ = renderer.render(metrics, theme, style, mode, units, options, snap, hist)?;
+    let strip_start = Instant::now();
+    for _ in 0..iterations {
+        let _ = renderer.render(metrics, theme, style, mode, units, options, snap, hist)?;
+    }
+    let strip_us = strip_start.elapsed().as_secs_f64() * 1_000_000.0 / f64::from(iterations);
+
+    let dpi = metrics.dpi.max(96);
+    let w = (FLYOUT_WIDTH_DIP * dpi as i32 + 48) / 96;
+    let h = (FLYOUT_HEIGHT_DIP * dpi as i32 + 48) / 96;
+    let mut surface = DibSurface::new(w, h)?;
+    let mut cmds = TextCmdList::new();
+    let mut overlay = GdiTextOverlay::new();
+
+    render_resource_flyout(
+        surface.pixels_mut(),
+        w,
+        h,
+        dpi,
+        style,
+        theme.is_light(),
+        units,
+        &flyout_view,
+        &mut cmds,
+    );
+    overlay.composite_cmds(&mut surface, cmds.as_slice())?;
+
+    let fly_start = Instant::now();
+    for _ in 0..iterations {
+        render_resource_flyout(
+            surface.pixels_mut(),
+            w,
+            h,
+            dpi,
+            style,
+            theme.is_light(),
+            units,
+            &flyout_view,
+            &mut cmds,
+        );
+        overlay.composite_cmds(&mut surface, cmds.as_slice())?;
+    }
+    let fly_us = fly_start.elapsed().as_secs_f64() * 1_000_000.0 / f64::from(iterations);
+
+    Ok((strip_us, fly_us))
+}
+
+fn run_bench_render(opts: &CliOptions) -> Result<()> {
+    let iterations = opts.count.unwrap_or(20).max(1);
+    let mut renderer = make_renderer(opts.backend)?;
+    let backend_name = match opts.backend {
+        BackendChoice::D2d => "d2d",
+        BackendChoice::Gdi => "gdi",
+    };
+    let theme = opts.theme.unwrap_or_else(render::read_taskbar_theme);
+    let mode = opts.display_mode.unwrap_or(DisplayMode::ResourceMonitor);
+    let units = if opts.bits {
+        UnitMode::Bits
+    } else {
+        UnitMode::Bytes
+    };
+    let taskbar_px = (opts.taskbar_dip * opts.dpi as i32 + 48) / 96;
+    let metrics = compute_layout_metrics(taskbar_px, opts.dpi, opts.two_line);
+    let (snap, hist) = demo_snapshot_and_history();
+
+    if let Some(style) = opts.style {
+        let (strip_us, fly_us) = bench_style_render(
+            renderer.as_mut(),
+            style,
+            metrics,
+            theme,
+            mode,
+            units,
+            &snap,
+            &hist,
+            iterations,
+        )?;
+        println!(
+            "bench_render style={} backend={} iterations={} mode={} dpi={} taskbar_dip={} two_line={} strip_us={:.1} flyout_us={:.1}",
+            style.as_key(),
+            backend_name,
+            iterations,
+            mode.as_key(),
+            metrics.dpi,
+            opts.taskbar_dip,
+            opts.two_line,
+            strip_us,
+            fly_us,
+        );
+        return Ok(());
+    }
+
+    let mut strip_total = 0.0;
+    let mut fly_total = 0.0;
+    for style in StyleTheme::ALL {
+        let (strip_us, fly_us) = bench_style_render(
+            renderer.as_mut(),
+            style,
+            metrics,
+            theme,
+            mode,
+            units,
+            &snap,
+            &hist,
+            iterations,
+        )?;
+        strip_total += strip_us;
+        fly_total += fly_us;
+        println!(
+            "bench_render style={} backend={} iterations={} mode={} dpi={} taskbar_dip={} two_line={} strip_us={:.1} flyout_us={:.1}",
+            style.as_key(),
+            backend_name,
+            iterations,
+            mode.as_key(),
+            metrics.dpi,
+            opts.taskbar_dip,
+            opts.two_line,
+            strip_us,
+            fly_us,
+        );
+    }
+    let styles = StyleTheme::ALL.len() as f64;
+    println!(
+        "bench_render_done backend={} styles={} iterations={} strip_avg_us={:.1} flyout_avg_us={:.1}",
+        backend_name,
+        StyleTheme::ALL.len(),
+        iterations,
+        strip_total / styles,
+        fly_total / styles,
     );
     Ok(())
 }
@@ -542,7 +784,7 @@ fn run() -> Result<()> {
     let opts = parse_args()?;
     if opts.help {
         println!(
-            "netspeedbar v2.0.0 (ARM64 & x86_64)\n  --list-adapters\n  --cli [--bits] [--adapter <idx>] [--count <n>]\n  --render-test <out.bmp> [--style <pulse|rings|gauge|terminal|liquid_glass|heat_map|bento|stacked_area|led_meter|orbit|classic>] [--mode <resource_monitor|net_speed|compact_pill>] [--backend d2d|gdi] [--theme dark|light] [--dpi <96|144|192>] [--taskbar-dip <32|48>] [--single-line]\n  --flyout-test <out.bmp> [--style <...>] [--theme dark|light] [--dpi <96|144|192>]\n  --measure-memory [--backend d2d|gdi] [--style <...>]\n  --stats [--stats-interval <sec>] [--stats-count <n>] [--bits] [--adapter <idx>]"
+            "netspeedbar v2.1.0 (ARM64 & x86_64)\n  --list-adapters\n  --cli [--bits] [--adapter <idx>] [--count <n>]\n  --render-test <out.bmp> [--style <pulse|rings|gauge|terminal|liquid_glass|heat_map|bento|stacked_area|led_meter|orbit|aurora|waveform|hud|spectrum|classic>] [--mode <resource_monitor|net_speed|compact_pill>] [--backend d2d|gdi] [--theme dark|light] [--dpi <96|144|192>] [--taskbar-dip <32|48>] [--single-line]\n  --flyout-test <out.bmp> [--style <...>] [--theme dark|light] [--dpi <96|144|192>]\n  --bench-render [--count <n>] [--style <...>] [--mode <...>] [--backend d2d|gdi] [--theme dark|light] [--dpi <96|144|192>] [--taskbar-dip <32|48>] [--single-line] [--bits]\n  --measure-memory [--backend d2d|gdi] [--style <...>]\n  --stats [--stats-interval <sec>] [--stats-count <n>] [--bits] [--adapter <idx>]"
         );
         return Ok(());
     }
@@ -557,6 +799,9 @@ fn run() -> Result<()> {
     }
     if let Some(ref bmp_path) = opts.flyout_test {
         return run_flyout_test(bmp_path, &opts);
+    }
+    if opts.bench_render {
+        return run_bench_render(&opts);
     }
     if opts.measure_memory {
         return run_measure_memory(start_wall, &opts);

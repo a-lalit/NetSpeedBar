@@ -15,9 +15,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, PWSTR, w};
 
 use crate::config::{AppConfig, ConfigAdapter};
-use crate::format::{UnitMode, format_total_bytes};
-use crate::rate::AdapterInfo;
-use crate::resources::{DisplayMode, ResourceSnapshot, format_gb_pair, format_pct};
+use crate::format::{UnitMode, format_speed, format_total_bytes};
+use crate::rate::{AdapterInfo, AdapterRate};
+use crate::resources::{DisplayMode, ResourceSnapshot, SessionStats, format_gb_pair, format_pct};
 use crate::theme::StyleTheme;
 
 const CMD_TOGGLE_FLYOUT: u32 = 1000;
@@ -28,6 +28,16 @@ const CMD_LAYOUT_SINGLE_LINE: u32 = 1004;
 const CMD_AUTOSTART: u32 = 1005;
 const CMD_RELOAD_CONFIG: u32 = 1006;
 const CMD_EXIT: u32 = 1007;
+const CMD_RESET_SESSION: u32 = 1008;
+const CMD_ANIMATE: u32 = 1009;
+
+const CMD_REFRESH_1S: u32 = 1300;
+const CMD_REFRESH_2S: u32 = 1301;
+const CMD_REFRESH_5S: u32 = 1302;
+
+const CMD_SHOW_CPU: u32 = 1400;
+const CMD_SHOW_RAM: u32 = 1401;
+const CMD_SHOW_DISK: u32 = 1402;
 
 const CMD_MODE_RESOURCE: u32 = 1050;
 const CMD_MODE_NET_ONLY: u32 = 1051;
@@ -53,6 +63,12 @@ pub enum MenuAction {
     SetAdapter(ConfigAdapter),
     ToggleAutostart,
     ReloadConfig,
+    ResetSessionStats,
+    SetRefreshMs(u32),
+    ToggleAnimate,
+    ToggleShowCpu,
+    ToggleShowRam,
+    ToggleShowDisk,
     Exit,
 }
 
@@ -271,7 +287,46 @@ pub fn show_context_menu(
         let _ = unsafe { AppendMenuW(offset_menu.0, MF_STRING | flag, cmd_id as usize, label) };
     }
 
+    // SAFETY: Creating Refresh Interval submenu.
+    let Ok(refresh_handle) = (unsafe { CreateMenu() }) else {
+        return None;
+    };
+    let refresh_menu = MenuGuard(refresh_handle);
+    for (cmd_id, ms, label) in [
+        (CMD_REFRESH_1S, 1000u32, w!("1 second")),
+        (CMD_REFRESH_2S, 2000u32, w!("2 seconds (low power)")),
+        (CMD_REFRESH_5S, 5000u32, w!("5 seconds (lowest power)")),
+    ] {
+        let flag = if cfg.refresh_ms == ms {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        };
+        // SAFETY: Appending refresh preset to owned `refresh_menu`.
+        let _ = unsafe { AppendMenuW(refresh_menu.0, MF_STRING | flag, cmd_id as usize, label) };
+    }
+
+    // SAFETY: Creating Metrics visibility submenu.
+    let Ok(metrics_handle) = (unsafe { CreateMenu() }) else {
+        return None;
+    };
+    let metrics_menu = MenuGuard(metrics_handle);
+    for (cmd_id, label, checked) in [
+        (CMD_SHOW_CPU, w!("CPU"), cfg.show_cpu),
+        (CMD_SHOW_RAM, w!("RAM"), cfg.show_ram),
+        (CMD_SHOW_DISK, w!("Disk"), cfg.show_disk),
+    ] {
+        let flag = if checked { MF_CHECKED } else { MF_UNCHECKED };
+        // SAFETY: Appending metric visibility toggle to owned `metrics_menu`.
+        let _ = unsafe { AppendMenuW(metrics_menu.0, MF_STRING | flag, cmd_id as usize, label) };
+    }
+
     let autostart_flag = if autostart_on {
+        MF_CHECKED
+    } else {
+        MF_UNCHECKED
+    };
+    let animate_flag = if cfg.animate {
         MF_CHECKED
     } else {
         MF_UNCHECKED
@@ -330,12 +385,40 @@ pub fn show_context_menu(
         );
         std::mem::forget(adapter_menu);
 
+        let _ = AppendMenuW(
+            main_menu.0,
+            MF_POPUP,
+            refresh_menu.0.0 as usize,
+            w!("Refresh Interval"),
+        );
+        std::mem::forget(refresh_menu);
+
+        let _ = AppendMenuW(
+            main_menu.0,
+            MF_POPUP,
+            metrics_menu.0.0 as usize,
+            w!("Metrics"),
+        );
+        std::mem::forget(metrics_menu);
+
         let _ = AppendMenuW(main_menu.0, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(
             main_menu.0,
             MF_STRING | autostart_flag,
             CMD_AUTOSTART as usize,
             w!("Start with Windows"),
+        );
+        let _ = AppendMenuW(
+            main_menu.0,
+            MF_STRING | animate_flag,
+            CMD_ANIMATE as usize,
+            w!("Animate history"),
+        );
+        let _ = AppendMenuW(
+            main_menu.0,
+            MF_STRING,
+            CMD_RESET_SESSION as usize,
+            w!("Reset session stats"),
         );
         let _ = AppendMenuW(
             main_menu.0,
@@ -388,6 +471,14 @@ pub fn show_context_menu(
         CMD_OFFSET_16 => Some(MenuAction::SetOffset(16)),
         CMD_OFFSET_24 => Some(MenuAction::SetOffset(24)),
         CMD_OFFSET_32 => Some(MenuAction::SetOffset(32)),
+        CMD_REFRESH_1S => Some(MenuAction::SetRefreshMs(1000)),
+        CMD_REFRESH_2S => Some(MenuAction::SetRefreshMs(2000)),
+        CMD_REFRESH_5S => Some(MenuAction::SetRefreshMs(5000)),
+        CMD_ANIMATE => Some(MenuAction::ToggleAnimate),
+        CMD_SHOW_CPU => Some(MenuAction::ToggleShowCpu),
+        CMD_SHOW_RAM => Some(MenuAction::ToggleShowRam),
+        CMD_SHOW_DISK => Some(MenuAction::ToggleShowDisk),
+        CMD_RESET_SESSION => Some(MenuAction::ResetSessionStats),
         CMD_AUTOSTART => Some(MenuAction::ToggleAutostart),
         CMD_RELOAD_CONFIG => Some(MenuAction::ReloadConfig),
         CMD_EXIT => Some(MenuAction::Exit),
@@ -469,7 +560,9 @@ impl TooltipWindow {
         &mut self,
         disp_info: &mut NMTTDISPINFOW,
         adapters: &[AdapterInfo],
+        rates: &[AdapterRate],
         snap: &ResourceSnapshot,
+        session: &SessionStats,
         style: StyleTheme,
     ) {
         let up_tot = format_total_bytes(snap.net_total_out_bytes);
@@ -499,12 +592,46 @@ impl TooltipWindow {
                     text.push_str(", ");
                 }
                 text.push_str(&a.name);
+                if let Some(rate) = rates.iter().find(|r| r.luid == a.luid)
+                    && (rate.down_bps > 0.0 || rate.up_bps > 0.0)
+                {
+                    let dn = format_speed(rate.down_bps, UnitMode::Bytes);
+                    let up = format_speed(rate.up_bps, UnitMode::Bytes);
+                    text.push_str(" ↓");
+                    text.push_str(dn.as_str());
+                    text.push_str(" ↑");
+                    text.push_str(up.as_str());
+                }
             }
         }
         text.push_str("\r\nSession: ↓ ");
         text.push_str(dn_tot.as_str());
         text.push_str("  ↑ ");
         text.push_str(up_tot.as_str());
+
+        let elapsed = if session.elapsed_secs >= 60.0 {
+            format!(
+                "{}m {}s",
+                (session.elapsed_secs / 60.0) as u64,
+                (session.elapsed_secs % 60.0) as u64
+            )
+        } else {
+            format!("{}s", session.elapsed_secs as u64)
+        };
+        let avg_dn = format_speed(session.avg_down_bps, UnitMode::Bytes);
+        let avg_up = format_speed(session.avg_up_bps, UnitMode::Bytes);
+        let peak_dn = format_speed(session.peak_down_bps, UnitMode::Bytes);
+        let peak_up = format_speed(session.peak_up_bps, UnitMode::Bytes);
+        text.push_str("\r\nElapsed ");
+        text.push_str(&elapsed);
+        text.push_str("  avg ↓");
+        text.push_str(avg_dn.as_str());
+        text.push_str(" ↑");
+        text.push_str(avg_up.as_str());
+        text.push_str("  peak ↓");
+        text.push_str(peak_dn.as_str());
+        text.push_str(" ↑");
+        text.push_str(peak_up.as_str());
 
         let mut len = 0usize;
         for ch in text.encode_utf16() {

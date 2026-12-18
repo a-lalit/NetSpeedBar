@@ -42,7 +42,7 @@ use crate::format::UnitMode;
 use crate::history::ResourceHistory;
 use crate::layout::{LayoutMetrics, LayoutMode};
 use crate::resources::{DisplayMode, ResourceSnapshot};
-use crate::theme::{Rgba, StyleTheme};
+use crate::theme::{Rgba, StyleOptions, StyleTheme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskbarTheme {
@@ -237,6 +237,7 @@ pub trait Renderer {
         style: StyleTheme,
         display_mode: DisplayMode,
         units: UnitMode,
+        options: StyleOptions,
         snap: &ResourceSnapshot,
         history: &ResourceHistory,
     ) -> Result<&DibSurface>;
@@ -603,6 +604,7 @@ impl Renderer for GdiRenderer {
         style: StyleTheme,
         display_mode: DisplayMode,
         units: UnitMode,
+        options: StyleOptions,
         snap: &ResourceSnapshot,
         history: &ResourceHistory,
     ) -> Result<&DibSurface> {
@@ -625,6 +627,7 @@ impl Renderer for GdiRenderer {
             units,
             snap,
             history,
+            options,
             &mut self.text_cmds,
         );
 
@@ -824,6 +827,7 @@ impl Renderer for D2dRenderer {
         style: StyleTheme,
         display_mode: DisplayMode,
         units: UnitMode,
+        options: StyleOptions,
         snap: &ResourceSnapshot,
         history: &ResourceHistory,
     ) -> Result<&DibSurface> {
@@ -848,6 +852,7 @@ impl Renderer for D2dRenderer {
                 units,
                 snap,
                 history,
+                options,
                 &mut self.text_cmds,
             );
             let bind_rect = RECT {
@@ -901,6 +906,7 @@ impl Renderer for D2dRenderer {
             units,
             snap,
             history,
+            options,
             &mut self.text_cmds,
         );
         self.text_overlay
@@ -969,9 +975,10 @@ pub fn write_preview_bmp(path: &Path, surface: &DibSurface, theme: TaskbarTheme)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::draw::{FLYOUT_HEIGHT_DIP, FLYOUT_WIDTH_DIP, render_resource_flyout};
+    use crate::draw::{FLYOUT_HEIGHT_DIP, FLYOUT_WIDTH_DIP, FlyoutView, render_resource_flyout};
     use crate::layout::compute_layout_metrics;
-    use crate::resources::{DiskSnapshot, MemorySnapshot};
+    use crate::resources::{DiskSnapshot, MemorySnapshot, SessionStats};
+    use crate::theme::StyleOptions;
 
     #[test]
     fn all_styles_modes_dpis_fit_without_clipping() {
@@ -997,6 +1004,16 @@ mod tests {
         };
         let mut hist = ResourceHistory::new();
         hist.push_sample(80.0, 50.0, 30.0, 100.0, 100.0, 148_000_000.0, 12_400_000.0);
+        let options = StyleOptions::default();
+        let session = SessionStats::default();
+        let flyout_view = FlyoutView {
+            snap: &snap,
+            history: &hist,
+            session,
+            adapters: &[],
+            rates: &[],
+            options,
+        };
 
         for style in StyleTheme::ALL {
             for mode in [
@@ -1023,6 +1040,7 @@ mod tests {
                                     units,
                                     &snap,
                                     &hist,
+                                    options,
                                     &mut cmds,
                                 );
                                 for cmd in cmds.as_slice() {
@@ -1048,7 +1066,7 @@ mod tests {
                 }
             }
 
-            // Also verify flyout text widths across all 11 styles at 96 & 144 DPI.
+            // Also verify flyout text widths across all styles at 96 & 144 DPI.
             for &dpi in &[96u32, 144] {
                 let scale = dpi as i32;
                 let fw = (FLYOUT_WIDTH_DIP * scale + 48) / 96;
@@ -1062,8 +1080,7 @@ mod tests {
                     style,
                     false,
                     UnitMode::Bytes,
-                    &snap,
-                    &hist,
+                    &flyout_view,
                     &mut cmds,
                 );
                 for cmd in cmds.as_slice() {

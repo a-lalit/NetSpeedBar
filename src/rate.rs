@@ -40,10 +40,31 @@ pub struct RateSnapshot {
     pub total_out_bytes: u64,
 }
 
+/// Per-adapter instantaneous rate plus session totals for breakdown display.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AdapterRate {
+    pub luid: u64,
+    pub down_bps: f64,
+    pub up_bps: f64,
+    pub total_in_bytes: u64,
+    pub total_out_bytes: u64,
+    pub peak_total_bps: f64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct AdapterTotal {
+    luid: u64,
+    total_in: u64,
+    total_out: u64,
+    peak_total_bps: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct RateTracker {
     prev: Vec<(u64, u64, u64)>,
     next: Vec<(u64, u64, u64)>,
+    adapter_totals: Vec<AdapterTotal>,
+    adapter_rates: Vec<AdapterRate>,
     initialized: bool,
     smoothing_alpha: f64,
     max_elapsed_secs: f64,
@@ -70,6 +91,8 @@ impl RateTracker {
         Self {
             prev: Vec::with_capacity(16),
             next: Vec::with_capacity(16),
+            adapter_totals: Vec::with_capacity(16),
+            adapter_rates: Vec::with_capacity(16),
             initialized: false,
             smoothing_alpha: smoothing_alpha.clamp(0.0, 0.95),
             max_elapsed_secs: DEFAULT_MAX_ELAPSED_SECS,
@@ -83,9 +106,22 @@ impl RateTracker {
     pub fn reset_baselines(&mut self) {
         self.prev.clear();
         self.next.clear();
+        self.adapter_rates.clear();
         self.initialized = false;
         self.up_bps = 0.0;
         self.down_bps = 0.0;
+    }
+
+    /// Clears session-cumulative byte totals and per-adapter breakdown state.
+    pub fn reset_session_totals(&mut self) {
+        self.total_in_bytes = 0;
+        self.total_out_bytes = 0;
+        self.adapter_totals.clear();
+        self.adapter_rates.clear();
+    }
+
+    pub fn adapter_rates(&self) -> &[AdapterRate] {
+        &self.adapter_rates
     }
 
     pub fn set_smoothing(&mut self, alpha: f64) {
@@ -134,18 +170,49 @@ impl RateTracker {
 
         let mut delta_in: u64 = 0;
         let mut delta_out: u64 = 0;
+        self.adapter_rates.clear();
 
         for s in samples {
+            let mut din = 0u64;
+            let mut dout = 0u64;
             if let Some(&(_, prev_in, prev_out)) =
                 self.prev.iter().find(|&&(luid, _, _)| luid == s.luid)
             {
                 if s.in_octets >= prev_in {
-                    delta_in = delta_in.saturating_add(s.in_octets - prev_in);
+                    din = s.in_octets - prev_in;
                 }
                 if s.out_octets >= prev_out {
-                    delta_out = delta_out.saturating_add(s.out_octets - prev_out);
+                    dout = s.out_octets - prev_out;
                 }
             }
+            delta_in = delta_in.saturating_add(din);
+            delta_out = delta_out.saturating_add(dout);
+
+            let total_idx =
+                if let Some(idx) = self.adapter_totals.iter().position(|t| t.luid == s.luid) {
+                    idx
+                } else {
+                    self.adapter_totals.push(AdapterTotal {
+                        luid: s.luid,
+                        ..AdapterTotal::default()
+                    });
+                    self.adapter_totals.len() - 1
+                };
+            let total = &mut self.adapter_totals[total_idx];
+            total.total_in = total.total_in.saturating_add(din);
+            total.total_out = total.total_out.saturating_add(dout);
+            let inst_total = din.saturating_add(dout) as f64 / elapsed_secs;
+            if inst_total > total.peak_total_bps {
+                total.peak_total_bps = inst_total;
+            }
+            self.adapter_rates.push(AdapterRate {
+                luid: s.luid,
+                down_bps: din as f64 / elapsed_secs,
+                up_bps: dout as f64 / elapsed_secs,
+                total_in_bytes: total.total_in,
+                total_out_bytes: total.total_out,
+                peak_total_bps: total.peak_total_bps,
+            });
         }
 
         std::mem::swap(&mut self.prev, &mut self.next);

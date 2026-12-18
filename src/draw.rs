@@ -2,18 +2,31 @@
 
 use std::f32::consts::PI;
 
-use crate::format::{StackStr, UnitMode, format_arrow_speed, format_speed, format_total_bytes};
+use crate::format::{
+    StackStr, UnitMode, format_arrow_speed, format_elapsed_secs, format_speed, format_total_bytes,
+};
 use crate::history::ResourceHistory;
 use crate::layout::{LayoutMetrics, LayoutMode, RectPx};
+use crate::rate::{AdapterInfo, AdapterRate};
 use crate::resources::{
-    DisplayMode, ResourceSnapshot, format_cpu_ram_line, format_gb_pair, format_int,
-    format_net_compact, format_pct,
+    DisplayMode, ResourceSnapshot, SessionStats, format_gb_pair, format_int, format_net_compact,
+    format_pct,
 };
-use crate::theme::{Rgba, StyleTheme, ThemePalette};
+use crate::theme::{Rgba, StyleOptions, StyleTheme, ThemePalette};
 
 pub const MAX_TEXT_CMDS: usize = 56;
 pub const FLYOUT_WIDTH_DIP: i32 = 348;
-pub const FLYOUT_HEIGHT_DIP: i32 = 380;
+pub const FLYOUT_HEIGHT_DIP: i32 = 460;
+
+/// Borrowed inputs for the resource flyout, including session and adapter detail.
+pub struct FlyoutView<'a> {
+    pub snap: &'a ResourceSnapshot,
+    pub history: &'a ResourceHistory,
+    pub session: SessionStats,
+    pub adapters: &'a [AdapterInfo],
+    pub rates: &'a [AdapterRate],
+    pub options: StyleOptions,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextAlign {
@@ -134,33 +147,36 @@ impl<'a> Canvas<'a> {
         if x < 0 || y < 0 || x >= self.width || y >= self.height {
             return;
         }
-        let cov = coverage.clamp(0.0, 1.0);
-        if cov <= 0.001 || color.a == 0 {
+        if color.a == 0 {
             return;
         }
-        let sa = (f32::from(color.a) / 255.0) * cov;
-        let sr = (f32::from(color.r) / 255.0) * sa;
-        let sg = (f32::from(color.g) / 255.0) * sa;
-        let sb = (f32::from(color.b) / 255.0) * sa;
+        let cov = (coverage.clamp(0.0, 1.0) * 255.0).round() as u32;
+        if cov == 0 {
+            return;
+        }
+        // Integer approximation of the previous f32 source-over blend:
+        // sa = a*cov/255, out = src_premul + dst_premul*(1-sa).
+        let sa = (u32::from(color.a) * cov + 127) / 255;
+        if sa == 0 {
+            return;
+        }
+        let inv = 255 - sa;
+        let sr = (u32::from(color.r) * sa + 127) / 255;
+        let sg = (u32::from(color.g) * sa + 127) / 255;
+        let sb = (u32::from(color.b) * sa + 127) / 255;
 
         let idx = (y as usize) * (self.width as usize) + (x as usize);
-        let dst = self.pixels[idx];
-        let da = f32::from(((dst >> 24) & 0xFF) as u8) / 255.0;
-        let dr = f32::from(((dst >> 16) & 0xFF) as u8) / 255.0;
-        let dg = f32::from(((dst >> 8) & 0xFF) as u8) / 255.0;
-        let db = f32::from((dst & 0xFF) as u8) / 255.0;
+        let d = self.pixels[idx];
+        let da = (d >> 24) & 0xFF;
+        let dr = (d >> 16) & 0xFF;
+        let dg = (d >> 8) & 0xFF;
+        let db = d & 0xFF;
 
-        let inv_sa = 1.0 - sa;
-        let oa = (sa + da * inv_sa).clamp(0.0, 1.0);
-        let or = (sr + dr * inv_sa).clamp(0.0, 1.0);
-        let og = (sg + dg * inv_sa).clamp(0.0, 1.0);
-        let ob = (sb + db * inv_sa).clamp(0.0, 1.0);
-
-        let a_u = (oa * 255.0).round() as u32;
-        let r_u = (or * 255.0).round() as u32;
-        let g_u = (og * 255.0).round() as u32;
-        let b_u = (ob * 255.0).round() as u32;
-        self.pixels[idx] = (a_u << 24) | (r_u << 16) | (g_u << 8) | b_u;
+        let oa = (sa + (da * inv + 127) / 255).min(255);
+        let or = (sr + (dr * inv + 127) / 255).min(255);
+        let og = (sg + (dg * inv + 127) / 255).min(255);
+        let ob = (sb + (db * inv + 127) / 255).min(255);
+        self.pixels[idx] = (oa << 24) | (or << 16) | (og << 8) | ob;
     }
 
     pub fn fill_rounded_rect(&mut self, rect: RectPx, radius: f32, color: Rgba) {
@@ -614,6 +630,12 @@ fn scale_px(dip: i32, dpi: u32) -> i32 {
     (dip * dpi.max(96) as i32 + 48) / 96
 }
 
+/// Returns true when the taskbar strip visual consumes rolling history samples.
+/// Used by the UI thread to skip history-signature work for text-only styles/modes.
+pub const fn style_uses_history_visual(style: StyleTheme, mode: DisplayMode) -> bool {
+    style_visual_width_dip(style, mode) > 0
+}
+
 const fn style_visual_width_dip(style: StyleTheme, mode: DisplayMode) -> i32 {
     if matches!(style, StyleTheme::Classic)
         || matches!(mode, DisplayMode::NetSpeedOnly)
@@ -658,6 +680,46 @@ pub fn taskbar_widget_size(
     (scale_px(chrome_dip + text_area_dip, metrics.dpi).max(64), h)
 }
 
+fn format_cpu_ram_filtered(snap: &ResourceSnapshot, options: StyleOptions) -> StackStr<48> {
+    let mut out = StackStr::<48>::empty();
+    if options.show_cpu {
+        out.push_bytes(b"CPU ");
+        let pct = format_pct(snap.cpu_pct);
+        out.push_bytes(pct.as_str().as_bytes());
+    }
+    if options.show_ram {
+        if !out.as_str().is_empty() {
+            out.push_bytes(b"  ");
+        }
+        out.push_bytes(b"RAM ");
+        let pct = format_pct(snap.memory.used_pct);
+        out.push_bytes(pct.as_str().as_bytes());
+    }
+    out
+}
+
+fn format_disk_filtered(snap: &ResourceSnapshot, options: StyleOptions) -> StackStr<24> {
+    let mut out = StackStr::<24>::empty();
+    if options.show_disk {
+        out.push_bytes(b"DSK ");
+        let pct = format_pct(snap.disk.activity_pct);
+        out.push_bytes(pct.as_str().as_bytes());
+    }
+    out
+}
+
+fn resource_load_pct(snap: &ResourceSnapshot, options: StyleOptions) -> f32 {
+    if options.show_cpu {
+        snap.cpu_pct
+    } else if options.show_ram {
+        snap.memory.used_pct
+    } else if options.show_disk {
+        snap.disk.activity_pct
+    } else {
+        0.0
+    }
+}
+
 /// Renders the compact Windows 11 taskbar strip in the active Figma style concept.
 #[allow(clippy::too_many_arguments)]
 pub fn render_taskbar_strip(
@@ -671,10 +733,11 @@ pub fn render_taskbar_strip(
     units: UnitMode,
     snap: &ResourceSnapshot,
     history: &ResourceHistory,
+    options: StyleOptions,
     text_cmds: &mut TextCmdList,
 ) {
     text_cmds.clear();
-    let pal = style.palette(system_light_taskbar);
+    let pal = style.palette(system_light_taskbar).with_options(options);
     let mut canvas = Canvas::new(pixels, width, height);
     canvas.clear(Rgba::new(0, 0, 0, 1));
 
@@ -697,7 +760,8 @@ pub fn render_taskbar_strip(
     if style == StyleTheme::Terminal && display_mode == DisplayMode::ResourceMonitor {
         let f_px = (metrics.font_size_px - 1).max(9);
         let mid_y = height / 2;
-        let cpu_ram = format_cpu_ram_line(snap.cpu_pct, snap.memory.used_pct);
+        let cpu_ram = format_cpu_ram_filtered(snap, options);
+        let resource_color = pal.load_color(resource_load_pct(snap, options));
         let dn = format_arrow_speed("↓", snap.net_down_bps, units);
         let up = format_arrow_speed("↑", snap.net_up_bps, units);
         let mut net_line = StackStr::<48>::empty();
@@ -719,7 +783,7 @@ pub fn render_taskbar_strip(
                 true,
                 true,
                 TextAlign::Left,
-                pal.load_color(snap.cpu_pct),
+                resource_color,
             );
             text_cmds.push(
                 net_line.as_str(),
@@ -748,7 +812,7 @@ pub fn render_taskbar_strip(
                 true,
                 true,
                 TextAlign::Left,
-                pal.load_color(snap.cpu_pct),
+                resource_color,
             );
             text_cmds.push(
                 net_line.as_str(),
@@ -872,7 +936,8 @@ pub fn render_taskbar_strip(
             }
         }
         DisplayMode::CompactPill => {
-            let cpu_ram = format_cpu_ram_line(snap.cpu_pct, snap.memory.used_pct);
+            let cpu_ram = format_cpu_ram_filtered(snap, options);
+            let resource_color = pal.load_color(resource_load_pct(snap, options));
             let net = format_net_compact(snap.net_down_bps, snap.net_up_bps, units);
             let f_px = (metrics.font_size_px - 1).max(9);
             if metrics.mode == LayoutMode::SingleLine {
@@ -891,7 +956,7 @@ pub fn render_taskbar_strip(
                     true,
                     mono,
                     TextAlign::Left,
-                    pal.load_color(snap.cpu_pct),
+                    resource_color,
                 );
                 text_cmds.push(
                     net.as_str(),
@@ -920,7 +985,7 @@ pub fn render_taskbar_strip(
                     true,
                     mono,
                     TextAlign::Left,
-                    pal.load_color(snap.cpu_pct),
+                    resource_color,
                 );
                 text_cmds.push(
                     net.as_str(),
@@ -940,19 +1005,21 @@ pub fn render_taskbar_strip(
         }
         DisplayMode::ResourceMonitor => {
             let f_px = (metrics.font_size_px - 1).max(9);
-            let cpu_ram = format_cpu_ram_line(snap.cpu_pct, snap.memory.used_pct);
-            let mut dsk = StackStr::<24>::empty();
-            dsk.push_bytes(b"DSK ");
-            let dp = format_pct(snap.disk.activity_pct);
-            dsk.push_bytes(dp.as_str().as_bytes());
+            let cpu_ram = format_cpu_ram_filtered(snap, options);
+            let dsk = format_disk_filtered(snap, options);
+            let resource_color = pal.load_color(resource_load_pct(snap, options));
 
             let up = format_arrow_speed("↑", snap.net_up_bps, units);
             let down = format_arrow_speed("↓", snap.net_down_bps, units);
 
             if metrics.mode == LayoutMode::SingleLine {
                 let mut left_all = StackStr::<48>::empty();
+                let has_cpu_ram = !cpu_ram.as_str().is_empty();
+                let has_disk = !dsk.as_str().is_empty();
                 left_all.push_bytes(cpu_ram.as_str().as_bytes());
-                left_all.push_bytes(b"  ");
+                if has_cpu_ram && has_disk {
+                    left_all.push_bytes(b"  ");
+                }
                 left_all.push_bytes(dsk.as_str().as_bytes());
 
                 let mut net_all = StackStr::<48>::empty();
@@ -975,7 +1042,7 @@ pub fn render_taskbar_strip(
                     true,
                     mono,
                     TextAlign::Left,
-                    pal.load_color(snap.cpu_pct),
+                    resource_color,
                 );
                 text_cmds.push(
                     net_all.as_str(),
@@ -1010,7 +1077,7 @@ pub fn render_taskbar_strip(
                     true,
                     mono,
                     TextAlign::Left,
-                    pal.load_color(snap.cpu_pct),
+                    resource_color,
                 );
                 text_cmds.push(
                     dsk.as_str(),
@@ -1070,28 +1137,27 @@ fn draw_taskbar_style_visual(
     history: &ResourceHistory,
     text_cmds: &mut TextCmdList,
 ) {
-    let mut cpu_buf = [0.0f32; 48];
-    let mut ram_buf = [0.0f32; 48];
-    let mut dn_buf = [0.0f32; 48];
-    let cpu_n = fill_series(&history.cpu_pct, 100.0, &mut cpu_buf);
-    let ram_n = fill_series(&history.ram_pct, 100.0, &mut ram_buf);
-    let dn_n = fill_net_down_series(history, &mut dn_buf);
-
-    let cpu_s = if cpu_n > 0 {
-        &cpu_buf[..cpu_n]
-    } else {
-        &[snap.cpu_pct / 100.0]
-    };
-    let ram_s = if ram_n > 0 {
-        &ram_buf[..ram_n]
-    } else {
-        &[snap.memory.used_pct / 100.0]
-    };
-    let dn_s = if dn_n > 0 { &dn_buf[..dn_n] } else { &[0.1] };
-
     match style {
         // 01. Pulse: 3 mini rolling sparklines (CPU traffic-light, MEM green, NET fixed blue)
         StyleTheme::Pulse => {
+            let mut cpu_buf = [0.0f32; 48];
+            let mut ram_buf = [0.0f32; 48];
+            let mut dn_buf = [0.0f32; 48];
+            let cpu_n = fill_series(&history.cpu_pct, 100.0, &mut cpu_buf);
+            let ram_n = fill_series(&history.ram_pct, 100.0, &mut ram_buf);
+            let dn_n = fill_net_down_series(history, &mut dn_buf);
+            let cpu_s: &[f32] = if cpu_n > 0 {
+                &cpu_buf[..cpu_n]
+            } else {
+                &[snap.cpu_pct / 100.0]
+            };
+            let ram_s: &[f32] = if ram_n > 0 {
+                &ram_buf[..ram_n]
+            } else {
+                &[snap.memory.used_pct / 100.0]
+            };
+            let dn_s: &[f32] = if dn_n > 0 { &dn_buf[..dn_n] } else { &[0.1] };
+
             let gap = 3;
             let sw = ((rect.width() - gap * 2) / 3).max(8);
             let boxes = [
@@ -1240,6 +1306,24 @@ fn draw_taskbar_style_visual(
         }
         // 06. Heat Map: 4x4 cold-blue-to-hot-red mini grid + 2 vertical time strips
         StyleTheme::HeatMap => {
+            let mut cpu_buf = [0.0f32; 48];
+            let mut ram_buf = [0.0f32; 48];
+            let mut dn_buf = [0.0f32; 48];
+            let cpu_n = fill_series(&history.cpu_pct, 100.0, &mut cpu_buf);
+            let ram_n = fill_series(&history.ram_pct, 100.0, &mut ram_buf);
+            let dn_n = fill_net_down_series(history, &mut dn_buf);
+            let cpu_s: &[f32] = if cpu_n > 0 {
+                &cpu_buf[..cpu_n]
+            } else {
+                &[snap.cpu_pct / 100.0]
+            };
+            let ram_s: &[f32] = if ram_n > 0 {
+                &ram_buf[..ram_n]
+            } else {
+                &[snap.memory.used_pct / 100.0]
+            };
+            let dn_s: &[f32] = if dn_n > 0 { &dn_buf[..dn_n] } else { &[0.1] };
+
             let grid_w = rect.height().min(rect.width() / 2);
             let g_gap = 1;
             let cell = ((grid_w - g_gap * 3) / 4).max(2);
@@ -1324,12 +1408,26 @@ fn draw_taskbar_style_visual(
             let mut u_buf = [0.0f32; 48];
             let mut s_buf = [0.0f32; 48];
             let mut d_buf = [0.0f32; 48];
+            let mut ram_buf = [0.0f32; 48];
+            let mut dn_buf = [0.0f32; 48];
             let un = fill_series(&history.cpu_user_pct, 100.0, &mut u_buf);
             let sn = fill_series(&history.cpu_sys_pct, 100.0, &mut s_buf);
-            let dn = fill_series(&history.disk_pct, 100.0, &mut d_buf);
-            let us = if un > 0 { &u_buf[..un] } else { &[0.2] };
-            let ss = if sn > 0 { &s_buf[..sn] } else { &[0.1] };
-            let ds = if dn > 0 { &d_buf[..dn] } else { &[0.05] };
+            let disk_n = fill_series(&history.disk_pct, 100.0, &mut d_buf);
+            let ram_n = fill_series(&history.ram_pct, 100.0, &mut ram_buf);
+            let dn_n = fill_net_down_series(history, &mut dn_buf);
+            let us: &[f32] = if un > 0 { &u_buf[..un] } else { &[0.2] };
+            let ss: &[f32] = if sn > 0 { &s_buf[..sn] } else { &[0.1] };
+            let ds: &[f32] = if disk_n > 0 {
+                &d_buf[..disk_n]
+            } else {
+                &[0.05]
+            };
+            let ram_s: &[f32] = if ram_n > 0 {
+                &ram_buf[..ram_n]
+            } else {
+                &[snap.memory.used_pct / 100.0]
+            };
+            let dn_s: &[f32] = if dn_n > 0 { &dn_buf[..dn_n] } else { &[0.1] };
 
             let gap = 3;
             let sw = ((rect.width() - gap * 2) / 3).max(10);
@@ -1443,6 +1541,200 @@ fn draw_taskbar_style_visual(
                 pal.accent_tertiary,
             );
         }
+        // 11. Aurora: layered network ribbon with CPU/RAM micro-bars and flowing up/down traces.
+        StyleTheme::Aurora => {
+            let card = RectPx {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
+            };
+            canvas.fill_rounded_rect(card, 5.0, pal.card_bg);
+            canvas.stroke_rounded_rect(card, 5.0, 1.0, pal.border);
+
+            let mut cpu_buf = [0.0f32; 48];
+            let mut ram_buf = [0.0f32; 48];
+            let mut dn_buf = [0.0f32; 48];
+            let mut up_buf = [0.0f32; 48];
+            let cpu_n = fill_series(&history.cpu_pct, 100.0, &mut cpu_buf);
+            let ram_n = fill_series(&history.ram_pct, 100.0, &mut ram_buf);
+            let dn_n = fill_net_down_series(history, &mut dn_buf);
+            let up_n = fill_net_up_series(history, &mut up_buf);
+            let cpu_s: &[f32] = if cpu_n > 0 {
+                &cpu_buf[..cpu_n]
+            } else {
+                &[snap.cpu_pct / 100.0]
+            };
+            let ram_s: &[f32] = if ram_n > 0 {
+                &ram_buf[..ram_n]
+            } else {
+                &[snap.memory.used_pct / 100.0]
+            };
+            let dn_s: &[f32] = if dn_n > 0 { &dn_buf[..dn_n] } else { &[0.0] };
+            let up_s: &[f32] = if up_n > 0 { &up_buf[..up_n] } else { &[0.0] };
+
+            let gap = 3;
+            let top_h = ((rect.height() * 2) / 5).max(8);
+            let mini_w = ((rect.width() - gap) / 2).max(8);
+            for (i, (series, color)) in [
+                (cpu_s, pal.load_color(snap.cpu_pct)),
+                (ram_s, pal.accent_quaternary),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let x = rect.left + i as i32 * (mini_w + gap);
+                canvas.draw_sparkline(
+                    RectPx {
+                        left: x,
+                        top: rect.top + 1,
+                        right: (x + mini_w).min(rect.right),
+                        bottom: rect.top + top_h,
+                    },
+                    series,
+                    *color,
+                    90,
+                );
+            }
+            let net_rect = RectPx {
+                left: rect.left + 1,
+                top: rect.top + top_h + gap,
+                right: rect.right - 1,
+                bottom: rect.bottom - 1,
+            };
+            canvas.draw_sparkline(net_rect, dn_s, pal.accent_primary, 70);
+            canvas.draw_sparkline(net_rect, up_s, pal.accent_secondary, 55);
+        }
+        // 12. Waveform: oscilloscope grid with down (cyan) and up (green) traces.
+        StyleTheme::Waveform => {
+            let card = RectPx {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
+            };
+            canvas.fill_rounded_rect(card, 3.0, pal.card_bg);
+            canvas.stroke_rounded_rect(card, 3.0, 1.0, pal.border);
+
+            for i in 1..3 {
+                let y = rect.top + rect.height() * i / 3;
+                canvas.draw_line(
+                    rect.left as f32 + 2.0,
+                    y as f32,
+                    rect.right as f32 - 2.0,
+                    y as f32,
+                    1.0,
+                    pal.track_bg,
+                );
+            }
+
+            let mut dn_buf = [0.0f32; 48];
+            let mut up_buf = [0.0f32; 48];
+            let dn_n = fill_net_down_series(history, &mut dn_buf);
+            let up_n = fill_net_up_series(history, &mut up_buf);
+            let dn_s: &[f32] = if dn_n > 0 { &dn_buf[..dn_n] } else { &[0.0] };
+            let up_s: &[f32] = if up_n > 0 { &up_buf[..up_n] } else { &[0.0] };
+
+            for (series, color, lift) in [
+                (dn_s, pal.accent_primary, 0.0f32),
+                (up_s, pal.accent_secondary, 0.24f32),
+            ] {
+                let segs = series.len().saturating_sub(1).max(1);
+                let mut prev: Option<(f32, f32)> = None;
+                for i in 0..=segs {
+                    let frac = i as f32 / segs as f32;
+                    let x = rect.left as f32 + 2.0 + frac * (rect.width() as f32 - 4.0);
+                    let y = rect.bottom as f32
+                        - 3.0
+                        - (series[i.min(series.len() - 1)].clamp(0.0, 1.0) * 0.62 + lift)
+                            * (rect.height() as f32 - 7.0);
+                    if let Some((px, py)) = prev {
+                        canvas.draw_line(px, py, x, y, 1.5, color);
+                    }
+                    prev = Some((x, y));
+                }
+            }
+        }
+        // 13. HUD: tactical 270-degree target rings for CPU/RAM/Net with center pip.
+        StyleTheme::Hud => {
+            let cx = (rect.left + rect.right) as f32 * 0.5;
+            let cy = (rect.top + rect.bottom) as f32 * 0.5;
+            let r_outer = (rect.width().min(rect.height()) as f32 * 0.44).clamp(7.0, 13.0);
+            let dn_frac = history.net_down_norm(history.net_down_bps.len().saturating_sub(1));
+            canvas.draw_arc(cx, cy, r_outer + 2.0, 1.0, 0.0, 360.0, pal.border);
+            canvas.draw_arc(cx, cy, r_outer, 2.0, 225.0, 270.0, pal.track_bg);
+            canvas.draw_arc(
+                cx,
+                cy,
+                r_outer,
+                2.0,
+                225.0,
+                (snap.cpu_pct / 100.0) * 270.0,
+                pal.accent_primary,
+            );
+            canvas.draw_arc(cx, cy, r_outer - 3.4, 1.8, 225.0, 270.0, pal.track_bg);
+            canvas.draw_arc(
+                cx,
+                cy,
+                r_outer - 3.4,
+                1.8,
+                225.0,
+                (snap.memory.used_pct / 100.0) * 270.0,
+                pal.accent_secondary,
+            );
+            canvas.draw_arc(cx, cy, r_outer - 6.6, 1.5, 225.0, 270.0, pal.track_bg);
+            canvas.draw_arc(
+                cx,
+                cy,
+                r_outer - 6.6,
+                1.5,
+                225.0,
+                dn_frac.max(0.10) * 270.0,
+                pal.accent_tertiary,
+            );
+            canvas.fill_circle(cx, cy, 1.8, pal.text_primary);
+        }
+        // 14. Spectrum: five compact analyzer bands for CPU/RAM/Disk/Down/Up.
+        StyleTheme::Spectrum => {
+            let bands = [
+                (snap.cpu_pct / 100.0, pal.load_color(snap.cpu_pct)),
+                (snap.memory.used_pct / 100.0, pal.accent_quaternary),
+                (snap.disk.activity_pct / 100.0, pal.accent_tertiary),
+                (
+                    history.net_down_norm(history.net_down_bps.len().saturating_sub(1)),
+                    pal.accent_primary,
+                ),
+                (
+                    history.net_up_norm(history.net_up_bps.len().saturating_sub(1)),
+                    pal.accent_secondary,
+                ),
+            ];
+            let gap = 2;
+            let bw = ((rect.width() - gap * (bands.len() as i32 - 1)) / bands.len() as i32).max(3);
+            for (i, (level, color)) in bands.iter().enumerate() {
+                let x = rect.left + i as i32 * (bw + gap);
+                let track = RectPx {
+                    left: x,
+                    top: rect.top,
+                    right: (x + bw).min(rect.right),
+                    bottom: rect.bottom,
+                };
+                canvas.fill_rounded_rect(track, 1.5, pal.track_bg);
+                let fill_h = ((rect.height() - 2) as f32 * level.clamp(0.04, 1.0)) as i32;
+                if fill_h > 0 {
+                    canvas.fill_rounded_rect(
+                        RectPx {
+                            left: track.left,
+                            top: track.bottom - fill_h,
+                            right: track.right,
+                            bottom: track.bottom,
+                        },
+                        1.5,
+                        *color,
+                    );
+                }
+            }
+        }
         StyleTheme::Classic => {}
     }
 }
@@ -1457,12 +1749,15 @@ pub fn render_resource_flyout(
     style: StyleTheme,
     system_light_taskbar: bool,
     units: UnitMode,
-    snap: &ResourceSnapshot,
-    history: &ResourceHistory,
+    view: &FlyoutView<'_>,
     text_cmds: &mut TextCmdList,
 ) {
     text_cmds.clear();
-    let pal = style.palette(system_light_taskbar);
+    let snap = view.snap;
+    let history = view.history;
+    let pal = style
+        .palette(system_light_taskbar)
+        .with_options(view.options);
     let mut canvas = Canvas::new(pixels, width, height);
     canvas.clear(Rgba::new(0, 0, 0, 0));
 
@@ -1489,12 +1784,20 @@ pub fn render_resource_flyout(
         StyleTheme::StackedArea => "CPU usage",
         StyleTheme::LedMeter => "Levels",
         StyleTheme::Orbit => "Overview",
+        StyleTheme::Aurora => "Aurora Flow",
+        StyleTheme::Waveform => "Waveform",
+        StyleTheme::Hud => "HUD Telemetry",
+        StyleTheme::Spectrum => "Spectrum",
         StyleTheme::Pulse | StyleTheme::Bento | StyleTheme::Classic => "Resource Monitor",
     };
     let header_sub = match style {
         StyleTheme::Rings => "Updated every 1 s",
         StyleTheme::StackedArea => "last 48 s",
         StyleTheme::LedMeter => "peak hold",
+        StyleTheme::Aurora => "flow state",
+        StyleTheme::Waveform => "scope trace",
+        StyleTheme::Hud => "target lock",
+        StyleTheme::Spectrum => "band analysis",
         _ => style.display_name(),
     };
 
@@ -1538,7 +1841,7 @@ pub fn render_resource_flyout(
         left: pad,
         top: s(40),
         right: width - pad,
-        bottom: height - pad,
+        bottom: height - pad - s(78),
     };
 
     let mut cpu_buf = [0.0f32; 48];
@@ -1665,7 +1968,12 @@ pub fn render_resource_flyout(
             dn_s,
             text_cmds,
         ),
-        StyleTheme::Pulse | StyleTheme::Classic => draw_flyout_pulse(
+        StyleTheme::Pulse
+        | StyleTheme::Aurora
+        | StyleTheme::Waveform
+        | StyleTheme::Hud
+        | StyleTheme::Spectrum
+        | StyleTheme::Classic => draw_flyout_pulse(
             &mut canvas,
             body,
             dpi,
@@ -1678,6 +1986,185 @@ pub fn render_resource_flyout(
             dsk_s,
             text_cmds,
         ),
+    }
+
+    draw_flyout_footer(&mut canvas, width, height, dpi, pad, &pal, view, text_cmds);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_flyout_footer(
+    canvas: &mut Canvas<'_>,
+    width: i32,
+    height: i32,
+    dpi: u32,
+    pad: i32,
+    pal: &ThemePalette,
+    view: &FlyoutView<'_>,
+    text: &mut TextCmdList,
+) {
+    let s = |dip: i32| scale_px(dip, dpi);
+    let footer_h = s(76);
+    let top = height - pad - footer_h;
+    canvas.draw_line(
+        pad as f32,
+        top as f32,
+        (width - pad) as f32,
+        top as f32,
+        1.0,
+        pal.border,
+    );
+
+    let mut elapsed = StackStr::<24>::empty();
+    elapsed.push_bytes(b"Session ");
+    let elapsed_s = format_elapsed_secs(view.session.elapsed_secs);
+    elapsed.push_bytes(elapsed_s.as_str().as_bytes());
+    text.push(
+        elapsed.as_str(),
+        RectPx {
+            left: pad,
+            top: top + s(5),
+            right: width - pad,
+            bottom: top + s(17),
+        },
+        s(8),
+        true,
+        false,
+        TextAlign::Left,
+        pal.text_primary,
+    );
+
+    let mut totals = StackStr::<48>::empty();
+    totals.push_bytes("Total ↓ ".as_bytes());
+    let total_in = format_total_bytes(view.session.total_in_bytes);
+    totals.push_bytes(total_in.as_str().as_bytes());
+    totals.push_bytes("   ↑ ".as_bytes());
+    let total_out = format_total_bytes(view.session.total_out_bytes);
+    totals.push_bytes(total_out.as_str().as_bytes());
+    text.push(
+        totals.as_str(),
+        RectPx {
+            left: pad,
+            top: top + s(18),
+            right: width - pad,
+            bottom: top + s(30),
+        },
+        s(8),
+        false,
+        false,
+        TextAlign::Left,
+        pal.text_muted,
+    );
+
+    let mut avg = StackStr::<48>::empty();
+    avg.push_bytes("Avg ↓ ".as_bytes());
+    let avg_dn = format_speed(view.session.avg_down_bps, UnitMode::Bytes);
+    avg.push_bytes(avg_dn.as_str().as_bytes());
+    avg.push_bytes("  ↑ ".as_bytes());
+    let avg_up = format_speed(view.session.avg_up_bps, UnitMode::Bytes);
+    avg.push_bytes(avg_up.as_str().as_bytes());
+    text.push(
+        avg.as_str(),
+        RectPx {
+            left: pad,
+            top: top + s(31),
+            right: width - pad,
+            bottom: top + s(43),
+        },
+        s(8),
+        false,
+        false,
+        TextAlign::Left,
+        pal.text_muted,
+    );
+
+    let mut peak = StackStr::<48>::empty();
+    peak.push_bytes("Peak ↓ ".as_bytes());
+    let peak_dn = format_speed(view.session.peak_down_bps, UnitMode::Bytes);
+    peak.push_bytes(peak_dn.as_str().as_bytes());
+    peak.push_bytes("  ↑ ".as_bytes());
+    let peak_up = format_speed(view.session.peak_up_bps, UnitMode::Bytes);
+    peak.push_bytes(peak_up.as_str().as_bytes());
+    text.push(
+        peak.as_str(),
+        RectPx {
+            left: pad,
+            top: top + s(44),
+            right: width - pad,
+            bottom: top + s(56),
+        },
+        s(8),
+        false,
+        false,
+        TextAlign::Left,
+        pal.accent_secondary,
+    );
+
+    let mut ranked = [usize::MAX; 2];
+    for slot in 0..ranked.len() {
+        let mut best = usize::MAX;
+        let mut best_score = -1.0f64;
+        for (idx, rate) in view.rates.iter().enumerate() {
+            if ranked[..slot].contains(&idx) {
+                continue;
+            }
+            let score = rate.down_bps + rate.up_bps;
+            if score > best_score {
+                best = idx;
+                best_score = score;
+            }
+        }
+        if best == usize::MAX {
+            break;
+        }
+        ranked[slot] = best;
+    }
+
+    for (line, idx) in ranked.iter().enumerate() {
+        if *idx == usize::MAX {
+            break;
+        }
+        let rate = view.rates[*idx];
+        let name = view
+            .adapters
+            .iter()
+            .find(|a| a.luid == rate.luid)
+            .map_or("Adapter", |a| a.name.as_str());
+        let mut speeds = StackStr::<40>::empty();
+        speeds.push_bytes("↓ ".as_bytes());
+        let dn = format_speed(rate.down_bps, UnitMode::Bytes);
+        speeds.push_bytes(dn.as_str().as_bytes());
+        speeds.push_bytes("  ↑ ".as_bytes());
+        let up = format_speed(rate.up_bps, UnitMode::Bytes);
+        speeds.push_bytes(up.as_str().as_bytes());
+        let y = top + s(58) + line as i32 * s(11);
+        text.push(
+            name,
+            RectPx {
+                left: pad,
+                top: y,
+                right: width - pad - s(120),
+                bottom: y + s(10),
+            },
+            s(8),
+            true,
+            false,
+            TextAlign::Left,
+            pal.text_primary,
+        );
+        text.push(
+            speeds.as_str(),
+            RectPx {
+                left: width - pad - s(118),
+                top: y,
+                right: width - pad,
+                bottom: y + s(10),
+            },
+            s(8),
+            false,
+            false,
+            TextAlign::Right,
+            pal.accent_primary,
+        );
     }
 }
 
@@ -3436,10 +3923,19 @@ mod tests {
     }
 
     #[test]
-    fn all_11_styles_render_taskbar_and_flyout_cleanly() {
+    fn all_styles_render_taskbar_and_flyout_cleanly() {
         let (snap, hist) = sample_state();
         let metrics = compute_layout_metrics(48, 96, true);
         let mut cmds = TextCmdList::new();
+        let options = StyleOptions::default();
+        let view = FlyoutView {
+            snap: &snap,
+            history: &hist,
+            session: SessionStats::default(),
+            adapters: &[],
+            rates: &[],
+            options,
+        };
 
         for style in StyleTheme::ALL {
             let (w, h) = taskbar_widget_size(metrics, style, DisplayMode::ResourceMonitor);
@@ -3455,6 +3951,7 @@ mod tests {
                 UnitMode::Bytes,
                 &snap,
                 &hist,
+                options,
                 &mut cmds,
             );
             assert!(
@@ -3475,8 +3972,7 @@ mod tests {
                 style,
                 false,
                 UnitMode::Bytes,
-                &snap,
-                &hist,
+                &view,
                 &mut cmds,
             );
             assert!(

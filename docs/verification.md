@@ -1,5 +1,119 @@
 # NetSpeedBar Verification Log
 
+## 0. v2.1 Phase R1 Baseline (Regression Harness)
+
+Baseline captured before renderer optimization on `aarch64-pc-windows-msvc`, `rustc 1.100.1`.
+
+| Gate | Target | Measured Result | Status |
+| --- | --- | --- | --- |
+| `cargo fmt --check` | 0 diffs | `0` diffs | Pass |
+| `cargo clippy --all-targets -- -D warnings` | 0 warnings | `0` warnings | Pass |
+| `cargo test` | All green | `88 passed; 0 failed` (`38` lib + `42` bin + `7` `tests/regression.rs` + `1` `tests/zero_alloc.rs`) | Pass |
+| Release render benchmark | Establish v2.1 baseline | `strip_avg_us=327.3`, `flyout_avg_us=4323.6` across `11` styles × `100` iterations (`96` DPI, `48` DIP taskbar, `resource_monitor`, `two_line=true`, GDI) | Baseline |
+
+Raw `--bench-render --count 100` output from `target-v21/release/netspeedbar.exe`:
+
+```text
+bench_render style=pulse backend=gdi iterations=100 mode=resource_monitor dpi=96 taskbar_dip=48 two_line=true strip_us=396.3 flyout_us=4162.4
+bench_render style=rings backend=gdi iterations=100 mode=resource_monitor dpi=96 taskbar_dip=48 two_line=true strip_us=345.2 flyout_us=4452.3
+bench_render style=gauge backend=gdi iterations=100 mode=resource_monitor dpi=96 taskbar_dip=48 two_line=true strip_us=337.7 flyout_us=4542.7
+bench_render style=terminal backend=gdi iterations=100 mode=resource_monitor dpi=96 taskbar_dip=48 two_line=true strip_us=222.3 flyout_us=4735.2
+bench_render style=liquid_glass backend=gdi iterations=100 mode=resource_monitor dpi=96 taskbar_dip=48 two_line=true strip_us=387.5 flyout_us=4778.8
+bench_render style=heat_map backend=gdi iterations=100 mode=resource_monitor dpi=96 taskbar_dip=48 two_line=true strip_us=321.4 flyout_us=2949.1
+bench_render style=bento backend=gdi iterations=100 mode=resource_monitor dpi=96 taskbar_dip=48 two_line=true strip_us=394.8 flyout_us=4428.2
+bench_render style=stacked_area backend=gdi iterations=100 mode=resource_monitor dpi=96 taskbar_dip=48 two_line=true strip_us=395.5 flyout_us=4099.2
+bench_render style=led_meter backend=gdi iterations=100 mode=resource_monitor dpi=96 taskbar_dip=48 two_line=true strip_us=327.4 flyout_us=4532.1
+bench_render style=orbit backend=gdi iterations=100 mode=resource_monitor dpi=96 taskbar_dip=48 two_line=true strip_us=360.7 flyout_us=4647.4
+bench_render style=classic backend=gdi iterations=100 mode=resource_monitor dpi=96 taskbar_dip=48 two_line=true strip_us=111.5 flyout_us=4232.0
+bench_render_done backend=gdi styles=11 iterations=100 strip_avg_us=327.3 flyout_avg_us=4323.6
+```
+
+## 0.1. v2.1 Phase R2 Renderer Optimization
+
+Implemented allocation-free dirty tracking plus cheaper raster paths:
+
+- `RingHistory` now tracks its peak incrementally, so `net_down_norm()` / `net_up_norm()` are O(1) instead of rescanning 48 samples per call.
+- Taskbar strip and flyout now keep frame fingerprints (`StripFrameKey` / `FlyoutFrameKey`) and skip `render + UpdateLayeredWindow` when snapshot/history/layout/theme inputs are unchanged. History fingerprints are only captured for strip styles that actually consume history.
+- Strip style visuals compute CPU/RAM/network series lazily per style instead of filling all series for every style.
+- `Canvas::blend_pixel` uses an integer source-over approximation instead of per-pixel f32 math.
+
+Verification on `aarch64-pc-windows-msvc`, `rustc 1.100.1`:
+
+| Gate | Result | Status |
+| --- | --- | --- |
+| `cargo fmt --check` | `0` diffs | Pass |
+| `cargo clippy --all-targets -- -D warnings` | `0` warnings | Pass |
+| `cargo test` | `92 passed; 0 failed` (`40` lib + `44` bin + `7` `tests/regression.rs` + `1` `tests/zero_alloc.rs`) | Pass |
+| `cargo build --release --bin netspeedbar --target-dir target-v21` | Finished `release` profile (`target\release\netspeedbar.exe` remained locked by a running instance, so the v2.1 target dir was used) | Pass |
+| Render benchmark (`--bench-render --count 200`, GDI, 96 DPI, 48 DIP, `resource_monitor`, two-line) | `strip_avg_us=318.2`, `flyout_avg_us=4203.2` vs R1 baseline `327.3` / `4323.6` | ~2.8% lower render cost; unchanged-frame skips are additional steady-state savings not included in this always-render benchmark |
+
+Raw benchmark tail:
+
+```text
+bench_render style=classic backend=gdi iterations=200 mode=resource_monitor dpi=96 taskbar_dip=48 two_line=true strip_us=88.9 flyout_us=4393.2
+bench_render_done backend=gdi styles=11 iterations=200 strip_avg_us=318.2 flyout_avg_us=4203.2
+```
+
+## 0.2. v2.1 Phase F1 + S1 — Features & New Styles (Final)
+
+Implemented session statistics, per-adapter breakdown, new config/menu controls, and four new styles (`aurora`, `waveform`, `hud`, `spectrum`; 11 → 15 total).
+
+Feature summary:
+
+- `AppConfig` additions (all backward compatible): `refresh_ms` (250–10,000 clamp), `animate`, `accent` (`#RRGGBB`), `opacity_pct` (20–100), `show_cpu`/`show_ram`/`show_disk`.
+- Menu additions: Refresh Interval submenu (1 s / 2 s / 5 s), checkable "Animate history", "Reset session stats".
+- `MeterCore`/`RateTracker` track session elapsed, totals, averages, peaks, and per-LUID adapter rates; flyout footer shows session totals/avg/peak plus top-2 active adapters.
+- Flyout height grew `380 → 460 DIP` to fit the session footer; strip styles unchanged.
+- New styles use only existing cheap primitives (sparklines, arcs, filled rects, polylines) — no new dependencies, zero heap allocations preserved.
+
+Verification on `aarch64-pc-windows-msvc`, `rustc 1.100.1`:
+
+| Gate | Result | Status |
+| --- | --- | --- |
+| `cargo fmt` | clean | Pass |
+| `cargo clippy --all-targets -- -D warnings` | `0` warnings | Pass |
+| `cargo test` | `92 passed; 0 failed` (`40` lib + `44` bin + `7` `tests/regression.rs` + `1` `tests/zero_alloc.rs`) | Pass |
+| `cargo build --release --target-dir target-v21` | `target-v21\release\netspeedbar.exe` = `366,592` bytes (`target\release` exe still locked by running instance) | Pass |
+| Zero-alloc gate | `0` heap allocations across all-style steady-state strip + flyout renders (`tests/zero_alloc.rs`) | Pass |
+
+Render benchmark (`--bench-render --count 100`, GDI, 96 DPI, 48 DIP, `resource_monitor`, two-line, **15 styles**):
+
+```text
+bench_render_done backend=gdi styles=15 iterations=100 strip_avg_us=331.9 flyout_avg_us=4846.9
+```
+
+Per-style strip cost is essentially unchanged vs the 11-style R1 baseline (`327.3 µs` avg → `331.9 µs` avg across 15 styles). Flyout average rose `4323.6 → 4846.9 µs`, explained by the `380 → 460 DIP` surface (+21% pixels) plus the session footer; per-pixel raster cost is comparable.
+
+Raw benchmark output:
+
+```text
+bench_render style=pulse backend=gdi iterations=100 mode=resource_monitor dpi=96 taskbar_dip=48 two_line=true strip_us=369.4 flyout_us=4748.2
+bench_render style=rings backend=gdi iterations=100 mode=resource_monitor dpi=96 taskbar_dip=48 two_line=true strip_us=332.1 flyout_us=4959.0
+bench_render style=gauge backend=gdi iterations=100 mode=resource_monitor dpi=96 taskbar_dip=48 two_line=true strip_us=332.4 flyout_us=5072.3
+bench_render style=terminal backend=gdi iterations=100 mode=resource_monitor dpi=96 taskbar_dip=48 two_line=true strip_us=226.0 flyout_us=4789.5
+bench_render style=liquid_glass backend=gdi iterations=100 mode=resource_monitor dpi=96 taskbar_dip=48 two_line=true strip_us=357.0 flyout_us=5164.6
+bench_render style=heat_map backend=gdi iterations=100 mode=resource_monitor dpi=96 taskbar_dip=48 two_line=true strip_us=309.9 flyout_us=3561.1
+bench_render style=bento backend=gdi iterations=100 mode=resource_monitor dpi=96 taskbar_dip=48 two_line=true strip_us=392.4 flyout_us=4944.5
+bench_render style=stacked_area backend=gdi iterations=100 mode=resource_monitor dpi=96 taskbar_dip=48 two_line=true strip_us=388.0 flyout_us=4662.8
+bench_render style=led_meter backend=gdi iterations=100 mode=resource_monitor dpi=96 taskbar_dip=48 two_line=true strip_us=333.6 flyout_us=5183.9
+bench_render style=orbit backend=gdi iterations=100 mode=resource_monitor dpi=96 taskbar_dip=48 two_line=true strip_us=352.1 flyout_us=5346.1
+bench_render style=aurora backend=gdi iterations=100 mode=resource_monitor dpi=96 taskbar_dip=48 two_line=true strip_us=419.9 flyout_us=4758.1
+bench_render style=waveform backend=gdi iterations=100 mode=resource_monitor dpi=96 taskbar_dip=48 two_line=true strip_us=373.8 flyout_us=4867.2
+bench_render style=hud backend=gdi iterations=100 mode=resource_monitor dpi=96 taskbar_dip=48 two_line=true strip_us=360.1 flyout_us=4922.8
+bench_render style=spectrum backend=gdi iterations=100 mode=resource_monitor dpi=96 taskbar_dip=48 two_line=true strip_us=332.4 flyout_us=4862.8
+bench_render style=classic backend=gdi iterations=100 mode=resource_monitor dpi=96 taskbar_dip=48 two_line=true strip_us=99.7 flyout_us=4860.7
+bench_render_done backend=gdi styles=15 iterations=100 strip_avg_us=331.9 flyout_avg_us=4846.9
+```
+
+Release artifacts (v2.1.0, `aarch64-pc-windows-msvc`):
+
+- `target-v21\release\netspeedbar.exe` (`366,592` bytes):
+  `c18017fc58c4b59f7ed70690dc2904c1e97d6e10fa36f526d75aa69de6b56295` (`dist\netspeedbar.exe.sha256`)
+- `dist\NetSpeedBar-2.1.0-arm64.zip` (`217,837` bytes — `netspeedbar.exe`, `README.md`, `LICENSE`):
+  `917b7c73905d8d7f6e9587b20249b2db746776d363237e715bed9edf7a8ea6d9` (`dist\NetSpeedBar-2.1.0-arm64.zip.sha256`)
+
+Note: `target\release\netspeedbar.exe` remained locked by a running instance throughout v2.1, so all release artifacts were built into `target-v21\`.
+
 ## 1. Automated Verification Summary (v2.0.0 — Windows 11 24H2 `10.0.26100.9711`, ARM64)
 
 | Budget / Gate (PRD 1.6 & 5.1) | Target | Measured Result | Status |
@@ -42,6 +156,13 @@
 - [ ] Accuracy tests A1–A7 confirmed on live laptop (10-min download, `Get-NetAdapterStatistics`, iperf3, loopback, VPN, Wi-Fi/5G/dongle toggles, sleep/resume)
 - [ ] Taskbar UI matrix P1–P12 confirmed on live laptop (100%–200% scale, small & normal taskbar, dark/light theme, flyouts, auto-hide, `explorer.exe` restart, fullscreen hide, RDP, right-click menu & tooltip)
 - [ ] 10-min `--stats` + WPA EcoQoS / wakeup check + 24 h soak flat handles/GDI/working set
+
+### v2.1-Specific Manual Checks (NEEDS HUMAN CHECK)
+- [ ] New styles `aurora`, `waveform`, `hud`, `spectrum` look correct on the real taskbar at 100%/150% scaling and both dark/light themes (`--render-test` / `--flyout-test` BMPs cover geometry but not live taskbar blending).
+- [ ] Flyout is now `348×460 DIP` — confirm it still anchors above the widget without covering the tray on small (32 DIP) and auto-hidden taskbars.
+- [ ] New config keys round-trip: `refresh_ms`, `animate`, `accent`, `opacity`, `show_cpu/ram/disk`; menu items "Refresh Interval", "Animate history", "Reset session stats" behave live.
+- [ ] Session footer totals/averages/peaks and per-adapter rows match `Get-NetAdapterStatistics` after a few minutes of traffic.
+- [ ] `accent`/`opacity` overrides visibly apply to strip and flyout without breaking hit-testing transparency.
 
 ### Quick Manual Verification Commands
 ```powershell

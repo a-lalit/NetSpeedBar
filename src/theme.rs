@@ -27,6 +27,20 @@ impl Rgba {
         }
     }
 
+    /// Parses `#RRGGBB` or `RRGGBB` into an opaque sRGB color.
+    pub fn from_hex(s: &str) -> Option<Self> {
+        let hex = s.trim().strip_prefix('#').unwrap_or(s.trim());
+        if hex.len() != 6 {
+            return None;
+        }
+        let value = u32::from_str_radix(hex, 16).ok()?;
+        Some(Self::rgb(
+            ((value >> 16) & 0xFF) as u8,
+            ((value >> 8) & 0xFF) as u8,
+            (value & 0xFF) as u8,
+        ))
+    }
+
     pub fn lerp(self, other: Self, t: f32) -> Self {
         let t = t.clamp(0.0, 1.0);
         let inv = 1.0 - t;
@@ -48,7 +62,7 @@ impl Rgba {
     }
 }
 
-/// All 10 Figma "Top Bar Monitor - 10 Style Concepts" themes plus Classic v1 transparent text.
+/// All 14 Figma "Top Bar Monitor" style-concept themes plus Classic v1 transparent text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StyleTheme {
     /// 01. Pulse — Rolling sparklines with traffic-light alert colors & fixed-blue network.
@@ -72,12 +86,20 @@ pub enum StyleTheme {
     LedMeter,
     /// 10. Orbit — Single concentric 270-degree open-ring glyph (CPU/Memory/Network).
     Orbit,
+    /// 11. Aurora — Flowing gradient network ribbon with soft resource glows.
+    Aurora,
+    /// 12. Waveform — Oscilloscope-style down/up traces over a dark grid.
+    Waveform,
+    /// 13. HUD — Compact radar/target telemetry dial with numeric readout.
+    Hud,
+    /// 14. Spectrum — Frequency-band utilization bars for CPU/RAM/Disk/Net.
+    Spectrum,
     /// Classic v1 — Minimal transparent Windows 11 taskbar text.
     Classic,
 }
 
 impl StyleTheme {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 15] = [
         Self::Pulse,
         Self::Rings,
         Self::Gauge,
@@ -88,6 +110,10 @@ impl StyleTheme {
         Self::StackedArea,
         Self::LedMeter,
         Self::Orbit,
+        Self::Aurora,
+        Self::Waveform,
+        Self::Hud,
+        Self::Spectrum,
         Self::Classic,
     ];
 
@@ -103,6 +129,10 @@ impl StyleTheme {
             Self::StackedArea => "stacked_area",
             Self::LedMeter => "led_meter",
             Self::Orbit => "orbit",
+            Self::Aurora => "aurora",
+            Self::Waveform => "waveform",
+            Self::Hud => "hud",
+            Self::Spectrum => "spectrum",
             Self::Classic => "classic",
         }
     }
@@ -119,6 +149,10 @@ impl StyleTheme {
             Self::StackedArea => "Stacked Area",
             Self::LedMeter => "LED Meter",
             Self::Orbit => "Orbit",
+            Self::Aurora => "Aurora",
+            Self::Waveform => "Waveform",
+            Self::Hud => "HUD",
+            Self::Spectrum => "Spectrum",
             Self::Classic => "Classic (v1)",
         }
     }
@@ -157,6 +191,14 @@ impl StyleTheme {
             Some(Self::LedMeter)
         } else if normalized.eq_ignore_ascii_case("orbit") {
             Some(Self::Orbit)
+        } else if normalized.eq_ignore_ascii_case("aurora") {
+            Some(Self::Aurora)
+        } else if normalized.eq_ignore_ascii_case("waveform") {
+            Some(Self::Waveform)
+        } else if normalized.eq_ignore_ascii_case("hud") {
+            Some(Self::Hud)
+        } else if normalized.eq_ignore_ascii_case("spectrum") {
+            Some(Self::Spectrum)
         } else if normalized.eq_ignore_ascii_case("classic") {
             Some(Self::Classic)
         } else {
@@ -173,7 +215,7 @@ impl StyleTheme {
         matches!(self, Self::Bento)
     }
 
-    /// Exact palettes sampled from the 10 Figma concept reference boards.
+    /// Exact palettes sampled from the Figma concept reference boards.
     pub const fn palette(self, system_light_taskbar: bool) -> ThemePalette {
         match self {
             // 01. Pulse: ok=#4ADE80, warn=#FACC15, crit=#F87171, accent=#60A5FA, card=#222429, track=#363A45
@@ -366,6 +408,82 @@ impl StyleTheme {
                 corner_radius_dip: 8.0,
                 flyout_radius_dip: 14.0,
             },
+            // 11. Aurora: flowing cyan/violet network aurora over deep space navy.
+            Self::Aurora => ThemePalette {
+                bar_bg: Rgba::new(0x0B, 0x12, 0x24, 236),
+                flyout_bg: Rgba::new(0x10, 0x18, 0x30, 248),
+                card_bg: Rgba::new(0x16, 0x22, 0x3D, 255),
+                border: Rgba::new(0x45, 0x63, 0x9E, 210),
+                track_bg: Rgba::new(0x1D, 0x2A, 0x48, 255),
+                text_primary: Rgba::rgb(0xF0, 0xF7, 0xFF),
+                text_muted: Rgba::rgb(0x8E, 0xA3, 0xC7),
+                load_low: Rgba::rgb(0x22, 0xD3, 0xEE),
+                load_mid: Rgba::rgb(0xA7, 0x8B, 0xFA),
+                load_high: Rgba::rgb(0xFB, 0x71, 0x85),
+                accent_primary: Rgba::rgb(0x22, 0xD3, 0xEE),
+                accent_secondary: Rgba::rgb(0xA7, 0x8B, 0xFA),
+                accent_tertiary: Rgba::rgb(0xF0, 0xAB, 0xFC),
+                accent_quaternary: Rgba::rgb(0x34, 0xD3, 0x99),
+                corner_radius_dip: 10.0,
+                flyout_radius_dip: 18.0,
+            },
+            // 12. Waveform: oscilloscope cyan trace on near-black with phosphor green CPU.
+            Self::Waveform => ThemePalette {
+                bar_bg: Rgba::new(0x04, 0x0A, 0x0D, 240),
+                flyout_bg: Rgba::new(0x06, 0x10, 0x14, 250),
+                card_bg: Rgba::new(0x0A, 0x18, 0x1E, 255),
+                border: Rgba::new(0x12, 0x5B, 0x63, 230),
+                track_bg: Rgba::new(0x0E, 0x27, 0x2E, 255),
+                text_primary: Rgba::rgb(0xD9, 0xFF, 0xF2),
+                text_muted: Rgba::rgb(0x62, 0xA8, 0xA0),
+                load_low: Rgba::rgb(0x34, 0xD3, 0x99),
+                load_mid: Rgba::rgb(0xFB, 0xBF, 0x24),
+                load_high: Rgba::rgb(0xFB, 0x71, 0x85),
+                accent_primary: Rgba::rgb(0x22, 0xD3, 0xEE),
+                accent_secondary: Rgba::rgb(0x34, 0xD3, 0x99),
+                accent_tertiary: Rgba::rgb(0xF0, 0xAB, 0xFC),
+                accent_quaternary: Rgba::rgb(0xFB, 0xBF, 0x24),
+                corner_radius_dip: 4.0,
+                flyout_radius_dip: 10.0,
+            },
+            // 13. HUD: tactical slate target dial with amber/cyan telemetry accents.
+            Self::Hud => ThemePalette {
+                bar_bg: Rgba::new(0x10, 0x14, 0x1A, 238),
+                flyout_bg: Rgba::new(0x14, 0x1A, 0x22, 248),
+                card_bg: Rgba::new(0x1B, 0x22, 0x2C, 255),
+                border: Rgba::new(0x38, 0x52, 0x6B, 230),
+                track_bg: Rgba::new(0x26, 0x33, 0x42, 255),
+                text_primary: Rgba::rgb(0xF8, 0xFA, 0xFC),
+                text_muted: Rgba::rgb(0x93, 0xA8, 0xBC),
+                load_low: Rgba::rgb(0x4A, 0xDE, 0x80),
+                load_mid: Rgba::rgb(0xF5, 0x9E, 0x0B),
+                load_high: Rgba::rgb(0xF8, 0x71, 0x71),
+                accent_primary: Rgba::rgb(0xF5, 0x9E, 0x0B),
+                accent_secondary: Rgba::rgb(0x22, 0xD3, 0xEE),
+                accent_tertiary: Rgba::rgb(0xA3, 0xE6, 0x35),
+                accent_quaternary: Rgba::rgb(0xFB, 0x71, 0x85),
+                corner_radius_dip: 5.0,
+                flyout_radius_dip: 12.0,
+            },
+            // 14. Spectrum: dark indigo analyzer with rainbow-ish band accents.
+            Self::Spectrum => ThemePalette {
+                bar_bg: Rgba::new(0x12, 0x0F, 0x24, 236),
+                flyout_bg: Rgba::new(0x17, 0x13, 0x2E, 248),
+                card_bg: Rgba::new(0x20, 0x1B, 0x3A, 255),
+                border: Rgba::new(0x56, 0x4A, 0x8C, 215),
+                track_bg: Rgba::new(0x2B, 0x24, 0x4D, 255),
+                text_primary: Rgba::rgb(0xF5, 0xF3, 0xFF),
+                text_muted: Rgba::rgb(0xA5, 0x9B, 0xD0),
+                load_low: Rgba::rgb(0x34, 0xD3, 0x99),
+                load_mid: Rgba::rgb(0xFB, 0xBF, 0x24),
+                load_high: Rgba::rgb(0xFB, 0x71, 0x85),
+                accent_primary: Rgba::rgb(0xA7, 0x8B, 0xFA),
+                accent_secondary: Rgba::rgb(0x22, 0xD3, 0xEE),
+                accent_tertiary: Rgba::rgb(0xF0, 0xAB, 0xFC),
+                accent_quaternary: Rgba::rgb(0x34, 0xD3, 0x99),
+                corner_radius_dip: 7.0,
+                flyout_radius_dip: 14.0,
+            },
             Self::Classic => {
                 if system_light_taskbar {
                     ThemePalette {
@@ -411,6 +529,28 @@ impl StyleTheme {
     }
 }
 
+/// User-facing visual overrides applied after a preset palette is selected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StyleOptions {
+    pub accent: Option<Rgba>,
+    pub opacity_pct: u32,
+    pub show_cpu: bool,
+    pub show_ram: bool,
+    pub show_disk: bool,
+}
+
+impl Default for StyleOptions {
+    fn default() -> Self {
+        Self {
+            accent: None,
+            opacity_pct: 100,
+            show_cpu: true,
+            show_ram: true,
+            show_disk: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ThemePalette {
     pub bar_bg: Rgba,
@@ -432,6 +572,28 @@ pub struct ThemePalette {
 }
 
 impl ThemePalette {
+    /// Applies user accent/opacity overrides without mutating preset definitions.
+    pub fn with_options(mut self, options: StyleOptions) -> Self {
+        if let Some(accent) = options.accent {
+            self.accent_primary = accent;
+            self.accent_secondary = accent.lerp(self.accent_secondary, 0.35);
+            self.accent_tertiary = accent.lerp(self.accent_tertiary, 0.35);
+            self.accent_quaternary = accent.lerp(self.accent_quaternary, 0.35);
+        }
+
+        let opacity = options.opacity_pct.clamp(20, 100) * 255 / 100;
+        if opacity < 255 {
+            let scale =
+                |color: Rgba| color.with_alpha(((u32::from(color.a) * opacity) / 255) as u8);
+            self.bar_bg = scale(self.bar_bg);
+            self.flyout_bg = scale(self.flyout_bg);
+            self.card_bg = scale(self.card_bg);
+            self.border = scale(self.border);
+            self.track_bg = scale(self.track_bg);
+        }
+        self
+    }
+
     /// Returns the alert-state color for a percentage in `0.0..=100.0`
     /// matching Figma Normal (<65%), Warning (65–84%), Critical (>=85%).
     pub fn load_color(&self, pct: f32) -> Rgba {
@@ -485,7 +647,7 @@ mod tests {
 
     #[test]
     fn all_themes_round_trip_keys() {
-        assert_eq!(StyleTheme::ALL.len(), 11);
+        assert_eq!(StyleTheme::ALL.len(), 15);
         for theme in StyleTheme::ALL {
             let key = theme.as_key();
             assert_eq!(StyleTheme::from_key(key), Some(theme));

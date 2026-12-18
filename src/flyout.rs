@@ -16,14 +16,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
-use crate::draw::{FLYOUT_HEIGHT_DIP, FLYOUT_WIDTH_DIP, TextCmdList, render_resource_flyout};
+use crate::draw::{
+    FLYOUT_HEIGHT_DIP, FLYOUT_WIDTH_DIP, FlyoutView, TextCmdList, render_resource_flyout,
+};
 use crate::error::{AppError, Result};
 use crate::format::UnitMode;
-use crate::history::ResourceHistory;
+use crate::history::HistorySignature;
 use crate::layout::{RectPx, compute_flyout_placement};
 use crate::render::{DibSurface, GdiTextOverlay, TaskbarTheme, present_dib};
-use crate::resources::ResourceSnapshot;
-use crate::theme::StyleTheme;
+use crate::resources::{ResourceSnapshot, SessionStats};
+use crate::theme::{StyleOptions, StyleTheme};
 
 static FLYOUT_CLASS_REGISTERED: OnceLock<bool> = OnceLock::new();
 
@@ -55,6 +57,68 @@ unsafe extern "system" fn flyout_wndproc(
     }
 }
 
+fn adapter_signature(
+    adapters: &[crate::rate::AdapterInfo],
+    rates: &[crate::rate::AdapterRate],
+) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |value: u64| {
+        hash ^= value;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for adapter in adapters {
+        mix(adapter.luid);
+        for byte in adapter.name.as_bytes() {
+            mix(u64::from(*byte));
+        }
+    }
+    for rate in rates {
+        mix(rate.luid);
+        mix(rate.down_bps.to_bits());
+        mix(rate.up_bps.to_bits());
+        mix(rate.total_in_bytes);
+        mix(rate.total_out_bytes);
+        mix(rate.peak_total_bps.to_bits());
+    }
+    hash
+}
+
+/// Allocation-free fingerprint of every input that can change flyout pixels.
+#[derive(Clone, Copy, PartialEq)]
+struct FlyoutFrameKey {
+    dpi: u32,
+    light: bool,
+    style: StyleTheme,
+    units: UnitMode,
+    options: StyleOptions,
+    snap: ResourceSnapshot,
+    session: SessionStats,
+    adapter_sig: u64,
+    history: HistorySignature,
+}
+
+impl FlyoutFrameKey {
+    fn current(
+        dpi: u32,
+        theme: TaskbarTheme,
+        style: StyleTheme,
+        units: UnitMode,
+        view: &FlyoutView<'_>,
+    ) -> Self {
+        Self {
+            dpi,
+            light: theme.is_light(),
+            style,
+            units,
+            options: view.options,
+            snap: *view.snap,
+            session: view.session,
+            adapter_sig: adapter_signature(view.adapters, view.rates),
+            history: view.history.signature(),
+        }
+    }
+}
+
 /// Click-to-open Resource Monitor flyout popover rendered in the active Figma style concept.
 pub struct FlyoutWindow {
     hwnd: HWND,
@@ -63,6 +127,7 @@ pub struct FlyoutWindow {
     text_cmds: TextCmdList,
     visible: bool,
     last_origin: POINT,
+    last_key: Option<FlyoutFrameKey>,
 }
 
 impl FlyoutWindow {
@@ -114,6 +179,7 @@ impl FlyoutWindow {
             text_cmds: TextCmdList::new(),
             visible: false,
             last_origin: POINT { x: 0, y: 0 },
+            last_key: None,
         })
     }
 
@@ -138,14 +204,13 @@ impl FlyoutWindow {
         theme: TaskbarTheme,
         style: StyleTheme,
         units: UnitMode,
-        snap: &ResourceSnapshot,
-        history: &ResourceHistory,
+        view: &FlyoutView<'_>,
     ) -> Result<()> {
         if self.is_visible() {
             self.hide();
             return Ok(());
         }
-        self.show_and_render(anchor_hwnd, dpi, theme, style, units, snap, history)
+        self.show_and_render(anchor_hwnd, dpi, theme, style, units, view)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -156,8 +221,7 @@ impl FlyoutWindow {
         theme: TaskbarTheme,
         style: StyleTheme,
         units: UnitMode,
-        snap: &ResourceSnapshot,
-        history: &ResourceHistory,
+        view: &FlyoutView<'_>,
     ) -> Result<()> {
         let dpi = dpi.max(96);
         let w = (FLYOUT_WIDTH_DIP * dpi as i32 + 48) / 96;
@@ -198,7 +262,8 @@ impl FlyoutWindow {
         let (x, y) = compute_flyout_placement(anchor, mon_rect, w, h, dpi);
         self.last_origin = POINT { x, y };
 
-        self.render_internal(w, h, dpi, theme, style, units, snap, history)?;
+        self.render_internal(w, h, dpi, theme, style, units, view)?;
+        self.last_key = Some(FlyoutFrameKey::current(dpi, theme, style, units, view));
 
         // SAFETY: Positioning, showing, and activating the flyout so click-outside dismisses cleanly.
         unsafe {
@@ -217,8 +282,7 @@ impl FlyoutWindow {
         theme: TaskbarTheme,
         style: StyleTheme,
         units: UnitMode,
-        snap: &ResourceSnapshot,
-        history: &ResourceHistory,
+        view: &FlyoutView<'_>,
     ) -> Result<()> {
         if !self.is_visible() {
             self.visible = false;
@@ -227,7 +291,13 @@ impl FlyoutWindow {
         let dpi = dpi.max(96);
         let w = (FLYOUT_WIDTH_DIP * dpi as i32 + 48) / 96;
         let h = (FLYOUT_HEIGHT_DIP * dpi as i32 + 48) / 96;
-        self.render_internal(w, h, dpi, theme, style, units, snap, history)
+        let key = FlyoutFrameKey::current(dpi, theme, style, units, view);
+        if self.last_key == Some(key) {
+            return Ok(());
+        }
+        self.render_internal(w, h, dpi, theme, style, units, view)?;
+        self.last_key = Some(key);
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -239,8 +309,7 @@ impl FlyoutWindow {
         theme: TaskbarTheme,
         style: StyleTheme,
         units: UnitMode,
-        snap: &ResourceSnapshot,
-        history: &ResourceHistory,
+        view: &FlyoutView<'_>,
     ) -> Result<()> {
         let need = match &self.surface {
             Some(s) => s.width != w || s.height != h,
@@ -262,8 +331,7 @@ impl FlyoutWindow {
             style,
             theme.is_light(),
             units,
-            snap,
-            history,
+            view,
             &mut self.text_cmds,
         );
         self.text_overlay

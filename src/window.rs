@@ -32,22 +32,24 @@ use windows::core::{PCWSTR, w};
 
 use crate::autostart;
 use crate::config::{AppConfig, ConfigAdapter};
+use crate::draw::{FlyoutView, style_uses_history_visual};
 use crate::error::{AppError, Result};
 use crate::flyout::FlyoutWindow;
 use crate::format::{StackStr, UnitMode, format_arrow_speed};
-use crate::history::ResourceHistory;
+use crate::history::{HistorySignature, ResourceHistory};
 use crate::layout::LayoutMetrics;
 use crate::menu::{MenuAction, TooltipWindow, show_context_menu};
 use crate::power::{PowerWatcher, SAMPLE_TIMER_ID, parse_display_off_setting};
-use crate::rate::{InterfaceSample, RateTracker};
+use crate::rate::{AdapterRate, InterfaceSample, RateTracker};
 use crate::render::{Renderer, TaskbarTheme, present_dib, read_taskbar_theme};
-use crate::resources::{CpuTracker, DiskTracker, ResourceSnapshot};
+use crate::resources::{CpuTracker, DiskTracker, DisplayMode, ResourceSnapshot, SessionStats};
 use crate::sampler::{AdapterSampler, AdapterSelection, WM_APP_NET_CHANGE};
 use crate::sys_sampler::SystemSampler;
 use crate::taskbar::{
     LayeredTaskbarPlacer, TaskbarPlacer, WM_APP_TASKBAR_EVENT, clear_pending_taskbar_event,
     is_foreground_shell_flyout,
 };
+use crate::theme::{StyleOptions, StyleTheme};
 
 const STATS_TIMER_ID: usize = 2;
 
@@ -74,6 +76,11 @@ pub struct MeterCore {
     snapshot: ResourceSnapshot,
     last_up: StackStr<32>,
     last_down: StackStr<32>,
+    session_start: Instant,
+    peak_down_bps: f64,
+    peak_up_bps: f64,
+    peak_total_bps: f64,
+    animate: bool,
 }
 
 impl MeterCore {
@@ -88,6 +95,11 @@ impl MeterCore {
             snapshot: ResourceSnapshot::default(),
             last_up: format_arrow_speed("↑", 0.0, unit),
             last_down: format_arrow_speed("↓", 0.0, unit),
+            session_start: Instant::now(),
+            peak_down_bps: 0.0,
+            peak_up_bps: 0.0,
+            peak_total_bps: 0.0,
+            animate: true,
         }
     }
 
@@ -99,6 +111,47 @@ impl MeterCore {
 
     pub fn set_smoothing(&mut self, smoothing: f64) {
         self.tracker.set_smoothing(smoothing);
+    }
+
+    pub fn set_animate(&mut self, animate: bool) {
+        self.animate = animate;
+    }
+
+    /// Resets session-cumulative network totals, peaks, and elapsed time.
+    pub fn reset_session_stats(&mut self) {
+        self.session_start = Instant::now();
+        self.peak_down_bps = 0.0;
+        self.peak_up_bps = 0.0;
+        self.peak_total_bps = 0.0;
+        self.tracker.reset_session_totals();
+        self.snapshot.net_total_in_bytes = 0;
+        self.snapshot.net_total_out_bytes = 0;
+    }
+
+    pub fn session_stats(&self) -> SessionStats {
+        let elapsed = self.session_start.elapsed().as_secs_f64();
+        SessionStats {
+            elapsed_secs: elapsed,
+            avg_down_bps: if elapsed > 0.0 {
+                self.snapshot.net_total_in_bytes as f64 / elapsed
+            } else {
+                0.0
+            },
+            avg_up_bps: if elapsed > 0.0 {
+                self.snapshot.net_total_out_bytes as f64 / elapsed
+            } else {
+                0.0
+            },
+            peak_down_bps: self.peak_down_bps,
+            peak_up_bps: self.peak_up_bps,
+            peak_total_bps: self.peak_total_bps,
+            total_in_bytes: self.snapshot.net_total_in_bytes,
+            total_out_bytes: self.snapshot.net_total_out_bytes,
+        }
+    }
+
+    pub fn adapter_rates(&self) -> &[AdapterRate] {
+        self.tracker.adapter_rates()
     }
 
     pub fn reset_baselines(&mut self) {
@@ -143,6 +196,10 @@ impl MeterCore {
             .disk_tracker
             .update(sys_sampler.sample_disk(), elapsed.as_secs_f64());
 
+        self.peak_down_bps = self.peak_down_bps.max(net.down_bps);
+        self.peak_up_bps = self.peak_up_bps.max(net.up_bps);
+        self.peak_total_bps = self.peak_total_bps.max(net.down_bps + net.up_bps);
+
         let prev_cpu_i = self.snapshot.cpu_pct.round() as i32;
         let prev_mem_i = self.snapshot.memory.used_pct.round() as i32;
         let prev_dsk_i = self.snapshot.disk.activity_pct.round() as i32;
@@ -159,15 +216,17 @@ impl MeterCore {
             net_total_out_bytes: net.total_out_bytes,
         };
 
-        self.history.push_sample(
-            cpu.total_pct,
-            cpu.user_pct,
-            cpu.system_pct,
-            mem.used_pct,
-            disk.activity_pct,
-            net.down_bps,
-            net.up_bps,
-        );
+        if self.animate {
+            self.history.push_sample(
+                cpu.total_pct,
+                cpu.user_pct,
+                cpu.system_pct,
+                mem.used_pct,
+                disk.activity_pct,
+                net.down_bps,
+                net.up_bps,
+            );
+        }
 
         let up = format_arrow_speed("↑", net.up_bps, self.unit);
         let down = format_arrow_speed("↓", net.down_bps, self.unit);
@@ -297,6 +356,50 @@ impl StatsTracker {
     }
 }
 
+/// Allocation-free fingerprint of every input that can change taskbar-strip pixels.
+/// History is only captured for styles/modes whose strip visual consumes it.
+#[derive(Clone, Copy, PartialEq)]
+struct StripFrameKey {
+    metrics: LayoutMetrics,
+    light: bool,
+    style: StyleTheme,
+    mode: DisplayMode,
+    units: UnitMode,
+    options: StyleOptions,
+    snap: ResourceSnapshot,
+    history: Option<HistorySignature>,
+}
+
+impl StripFrameKey {
+    #[allow(clippy::too_many_arguments)]
+    fn current(
+        metrics: LayoutMetrics,
+        theme: TaskbarTheme,
+        style: StyleTheme,
+        mode: DisplayMode,
+        units: UnitMode,
+        options: StyleOptions,
+        animate: bool,
+        snap: &ResourceSnapshot,
+        history: &ResourceHistory,
+    ) -> Self {
+        Self {
+            metrics,
+            light: theme.is_light(),
+            style,
+            mode,
+            units,
+            options,
+            snap: *snap,
+            history: if animate && style_uses_history_visual(style, mode) {
+                Some(history.signature())
+            } else {
+                None
+            },
+        }
+    }
+}
+
 struct WindowState<S: AdapterSampler, Y: SystemSampler> {
     renderer: Box<dyn Renderer>,
     placer: Box<dyn TaskbarPlacer>,
@@ -314,21 +417,40 @@ struct WindowState<S: AdapterSampler, Y: SystemSampler> {
     widget_width: i32,
     widget_height: i32,
     last_presented_pos: Option<POINT>,
+    last_strip_key: Option<StripFrameKey>,
     last_tick: Instant,
 }
 
 impl<S: AdapterSampler, Y: SystemSampler> WindowState<S, Y> {
+    fn strip_frame_key(&self) -> StripFrameKey {
+        StripFrameKey::current(
+            self.metrics,
+            self.theme,
+            self.cfg.style,
+            self.cfg.display_mode,
+            self.cfg.units,
+            self.cfg.style_options(),
+            self.cfg.animate,
+            self.core.snapshot(),
+            self.core.history(),
+        )
+    }
+
     fn redraw_only(&mut self, hwnd: HWND, pos: POINT) -> Result<()> {
+        let key = self.strip_frame_key();
         let surface = self.renderer.render(
             self.metrics,
             self.theme,
             self.cfg.style,
             self.cfg.display_mode,
             self.cfg.units,
+            self.cfg.style_options(),
             self.core.snapshot(),
             self.core.history(),
         )?;
-        present_dib(hwnd, pos, surface)
+        present_dib(hwnd, pos, surface)?;
+        self.last_strip_key = Some(key);
+        Ok(())
     }
 
     fn sync_and_render(
@@ -380,19 +502,23 @@ impl<S: AdapterSampler, Y: SystemSampler> WindowState<S, Y> {
             y: snap.placement.y,
         };
         let pos_changed = self.last_presented_pos != Some(target_pt);
+        let frame_key = self.strip_frame_key();
+        let frame_changed = self.last_strip_key != Some(frame_key);
 
-        if force_render || metrics_changed || size_changed || pos_changed {
+        if force_render || metrics_changed || size_changed || pos_changed || frame_changed {
             let surface = self.renderer.render(
                 self.metrics,
                 self.theme,
                 self.cfg.style,
                 self.cfg.display_mode,
                 self.cfg.units,
+                self.cfg.style_options(),
                 self.core.snapshot(),
                 self.core.history(),
             )?;
             present_dib(hwnd, target_pt, surface)?;
             self.last_presented_pos = Some(target_pt);
+            self.last_strip_key = Some(frame_key);
         }
 
         self.placer.apply_placement(
@@ -403,14 +529,21 @@ impl<S: AdapterSampler, Y: SystemSampler> WindowState<S, Y> {
             force_zorder,
         );
 
+        let flyout_view = FlyoutView {
+            snap: self.core.snapshot(),
+            history: self.core.history(),
+            session: self.core.session_stats(),
+            adapters: self.sampler.selected_adapters(),
+            rates: self.core.adapter_rates(),
+            options: self.cfg.style_options(),
+        };
         if let Some(ref mut flyout) = self.flyout {
             let _ = flyout.refresh_if_visible(
                 self.metrics.dpi,
                 self.theme,
                 self.cfg.style,
                 self.cfg.units,
-                self.core.snapshot(),
-                self.core.history(),
+                &flyout_view,
             );
         }
         Ok(())
@@ -425,6 +558,7 @@ impl<S: AdapterSampler, Y: SystemSampler> WindowState<S, Y> {
     fn apply_config(&mut self, hwnd: HWND, new_cfg: AppConfig) {
         let adapter_changed = new_cfg.adapter != self.cfg.adapter;
         let units_changed = new_cfg.units != self.cfg.units;
+        let refresh_changed = new_cfg.refresh_ms != self.cfg.refresh_ms;
         let layout_changed = new_cfg.two_lines != self.cfg.two_lines
             || new_cfg.offset_dip != self.cfg.offset_dip
             || new_cfg.style != self.cfg.style
@@ -432,6 +566,11 @@ impl<S: AdapterSampler, Y: SystemSampler> WindowState<S, Y> {
 
         self.cfg = new_cfg;
         self.core.set_smoothing(self.cfg.smoothing);
+        self.core.set_animate(self.cfg.animate);
+        if refresh_changed {
+            self.power.set_interval_ms(self.cfg.refresh_ms);
+            self.last_tick = Instant::now();
+        }
 
         if units_changed {
             self.core.set_unit(self.cfg.units);
@@ -450,6 +589,14 @@ impl<S: AdapterSampler, Y: SystemSampler> WindowState<S, Y> {
     }
 
     fn toggle_flyout(&mut self, hwnd: HWND) {
+        let view = FlyoutView {
+            snap: self.core.snapshot(),
+            history: self.core.history(),
+            session: self.core.session_stats(),
+            adapters: self.sampler.selected_adapters(),
+            rates: self.core.adapter_rates(),
+            options: self.cfg.style_options(),
+        };
         if let Some(ref mut flyout) = self.flyout {
             let _ = flyout.toggle(
                 hwnd,
@@ -457,8 +604,7 @@ impl<S: AdapterSampler, Y: SystemSampler> WindowState<S, Y> {
                 self.theme,
                 self.cfg.style,
                 self.cfg.units,
-                self.core.snapshot(),
-                self.core.history(),
+                &view,
             );
         }
     }
@@ -510,6 +656,41 @@ impl<S: AdapterSampler, Y: SystemSampler> WindowState<S, Y> {
                 self.apply_config(hwnd, next);
                 self.save_config();
             }
+            MenuAction::ResetSessionStats => {
+                self.core.reset_session_stats();
+                self.last_strip_key = None;
+                let _ = self.sync_and_render(hwnd, true, false);
+            }
+            MenuAction::SetRefreshMs(ms) => {
+                let mut next = self.cfg.clone();
+                next.refresh_ms = ms.clamp(250, 10_000);
+                self.apply_config(hwnd, next);
+                self.save_config();
+            }
+            MenuAction::ToggleAnimate => {
+                let mut next = self.cfg.clone();
+                next.animate = !next.animate;
+                self.apply_config(hwnd, next);
+                self.save_config();
+            }
+            MenuAction::ToggleShowCpu => {
+                let mut next = self.cfg.clone();
+                next.show_cpu = !next.show_cpu;
+                self.apply_config(hwnd, next);
+                self.save_config();
+            }
+            MenuAction::ToggleShowRam => {
+                let mut next = self.cfg.clone();
+                next.show_ram = !next.show_ram;
+                self.apply_config(hwnd, next);
+                self.save_config();
+            }
+            MenuAction::ToggleShowDisk => {
+                let mut next = self.cfg.clone();
+                next.show_disk = !next.show_disk;
+                self.apply_config(hwnd, next);
+                self.save_config();
+            }
             MenuAction::ToggleAutostart => {
                 let _ = autostart::set_enabled(!autostart_on);
             }
@@ -531,13 +712,13 @@ impl<S: AdapterSampler, Y: SystemSampler> WindowState<S, Y> {
         let elapsed = now.duration_since(self.last_tick);
         self.last_tick = now;
 
-        let changed = self
+        let _changed = self
             .core
             .tick(&mut self.sampler, &mut self.sys_sampler, elapsed)
             .unwrap_or(false);
-        let animated_style = self.cfg.style != crate::theme::StyleTheme::Classic;
+        let frame_key = self.strip_frame_key();
 
-        if changed || animated_style {
+        if self.last_strip_key != Some(frame_key) {
             if let Some(pos) = self.last_presented_pos {
                 let _ = self.redraw_only(hwnd, pos);
             } else {
@@ -545,14 +726,21 @@ impl<S: AdapterSampler, Y: SystemSampler> WindowState<S, Y> {
             }
         }
 
+        let flyout_view = FlyoutView {
+            snap: self.core.snapshot(),
+            history: self.core.history(),
+            session: self.core.session_stats(),
+            adapters: self.sampler.selected_adapters(),
+            rates: self.core.adapter_rates(),
+            options: self.cfg.style_options(),
+        };
         if let Some(ref mut flyout) = self.flyout {
             let _ = flyout.refresh_if_visible(
                 self.metrics.dpi,
                 self.theme,
                 self.cfg.style,
                 self.cfg.units,
-                self.core.snapshot(),
-                self.core.history(),
+                &flyout_view,
             );
         }
     }
@@ -611,7 +799,9 @@ unsafe extern "system" fn wndproc<S: AdapterSampler, Y: SystemSampler>(
                             tt.populate_dispinfo(
                                 disp,
                                 state.sampler.selected_adapters(),
+                                state.core.adapter_rates(),
                                 state.core.snapshot(),
+                                &state.core.session_stats(),
                                 state.cfg.style,
                             );
                         }
@@ -884,6 +1074,7 @@ pub fn create_and_start_live_window<S: AdapterSampler + 'static, Y: SystemSample
         widget_width,
         widget_height,
         last_presented_pos: None,
+        last_strip_key: None,
         last_tick: Instant::now(),
     });
     state.sync_and_render(hwnd, true, true)?;

@@ -5,9 +5,29 @@ use std::path::{Path, PathBuf};
 use crate::error::Result;
 use crate::format::UnitMode;
 use crate::resources::DisplayMode;
-use crate::theme::StyleTheme;
+use crate::theme::{Rgba, StyleOptions, StyleTheme};
 
 pub const DEFAULT_OFFSET_DIP: i32 = 8;
+
+fn parse_bool(val: &str) -> bool {
+    matches!(
+        val.to_ascii_lowercase().as_str(),
+        "1" | "true" | "on" | "yes" | "enabled"
+    )
+}
+
+fn strip_comment(line: &str) -> &str {
+    let mut quote = None;
+    for (idx, ch) in line.char_indices() {
+        match (quote, ch) {
+            (None, '"' | '\'') => quote = Some(ch),
+            (Some(q), c) if c == q => quote = None,
+            (None, '#') => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigAdapter {
@@ -26,6 +46,13 @@ pub struct AppConfig {
     pub smoothing: f64,
     pub style: StyleTheme,
     pub display_mode: DisplayMode,
+    pub refresh_ms: u32,
+    pub animate: bool,
+    pub accent: Option<Rgba>,
+    pub opacity_pct: u32,
+    pub show_cpu: bool,
+    pub show_ram: bool,
+    pub show_disk: bool,
 }
 
 impl Default for AppConfig {
@@ -38,15 +65,32 @@ impl Default for AppConfig {
             smoothing: 0.0,
             style: StyleTheme::Pulse,
             display_mode: DisplayMode::ResourceMonitor,
+            refresh_ms: 1000,
+            animate: true,
+            accent: None,
+            opacity_pct: 100,
+            show_cpu: true,
+            show_ram: true,
+            show_disk: true,
         }
     }
 }
 
 impl AppConfig {
+    pub fn style_options(&self) -> StyleOptions {
+        StyleOptions {
+            accent: self.accent,
+            opacity_pct: self.opacity_pct,
+            show_cpu: self.show_cpu,
+            show_ram: self.show_ram,
+            show_disk: self.show_disk,
+        }
+    }
+
     pub fn parse(text: &str) -> Self {
         let mut cfg = Self::default();
         for raw_line in text.lines() {
-            let line = raw_line.split('#').next().unwrap_or("").trim();
+            let line = strip_comment(raw_line).trim();
             if line.is_empty() {
                 continue;
             }
@@ -120,6 +164,36 @@ impl AppConfig {
                         cfg.display_mode = mode;
                     }
                 }
+                "refresh_ms" | "refresh" => {
+                    if let Ok(ms) = val.parse::<u32>() {
+                        cfg.refresh_ms = ms.clamp(250, 10_000);
+                    }
+                }
+                "animate" | "animation" => {
+                    cfg.animate = parse_bool(val);
+                }
+                "accent" | "accent_color" => {
+                    cfg.accent =
+                        if val.eq_ignore_ascii_case("none") || val.eq_ignore_ascii_case("auto") {
+                            None
+                        } else {
+                            Rgba::from_hex(val)
+                        };
+                }
+                "opacity" | "opacity_pct" => {
+                    if let Ok(pct) = val.parse::<u32>() {
+                        cfg.opacity_pct = pct.clamp(20, 100);
+                    }
+                }
+                "show_cpu" | "show_processor" => {
+                    cfg.show_cpu = parse_bool(val);
+                }
+                "show_ram" | "show_memory" => {
+                    cfg.show_ram = parse_bool(val);
+                }
+                "show_disk" => {
+                    cfg.show_disk = parse_bool(val);
+                }
                 _ => {}
             }
         }
@@ -144,10 +218,20 @@ impl AppConfig {
         };
         let style_str = self.style.as_key();
         let mode_str = self.display_mode.as_key();
+        let animate_str = if self.animate { "true" } else { "false" };
+        let accent_str = self.accent.map_or_else(
+            || String::from("none"),
+            |c| format!("#{:02X}{:02X}{:02X}", c.r, c.g, c.b),
+        );
+        let show_cpu_str = if self.show_cpu { "true" } else { "false" };
+        let show_ram_str = if self.show_ram { "true" } else { "false" };
+        let show_disk_str = if self.show_disk { "true" } else { "false" };
         format!(
-            "# NetSpeedBar v2 configuration\nunits = \"{units_str}\"\nlayout = \"{layout_str}\"\nadapter = \"{adapter_line}\"\noffset_dip = {}\nsmoothing = {:.2}\nstyle = \"{style_str}\"\ndisplay_mode = \"{mode_str}\"\n",
+            "# NetSpeedBar v2 configuration\nunits = \"{units_str}\"\nlayout = \"{layout_str}\"\nadapter = \"{adapter_line}\"\noffset_dip = {}\nsmoothing = {:.2}\nstyle = \"{style_str}\"\ndisplay_mode = \"{mode_str}\"\nrefresh_ms = {}\nanimate = {animate_str}\naccent = \"{accent_str}\"\nopacity = {}\nshow_cpu = {show_cpu_str}\nshow_ram = {show_ram_str}\nshow_disk = {show_disk_str}\n",
             self.offset_dip.clamp(0, 200),
             self.smoothing.clamp(0.0, 0.90),
+            self.refresh_ms.clamp(250, 10_000),
+            self.opacity_pct.clamp(20, 100),
         )
     }
 
@@ -200,9 +284,16 @@ mod tests {
         assert_eq!(def.smoothing, 0.0);
         assert_eq!(def.style, StyleTheme::Pulse);
         assert_eq!(def.display_mode, DisplayMode::ResourceMonitor);
+        assert_eq!(def.refresh_ms, 1000);
+        assert!(def.animate);
+        assert_eq!(def.accent, None);
+        assert_eq!(def.opacity_pct, 100);
+        assert!(def.show_cpu);
+        assert!(def.show_ram);
+        assert!(def.show_disk);
 
         let parsed = AppConfig::parse(
-            r#"
+            r##"
 # NetSpeedBar config
 units = "bits"
 layout = "single_line"
@@ -211,7 +302,14 @@ offset_dip = 16
 smoothing = 0.25
 style = "liquid_glass"
 display_mode = "compact_pill"
-"#,
+refresh_ms = 2000
+animate = false
+accent = "#22D3EE"
+opacity = 82
+show_cpu = false
+show_ram = true
+show_disk = false
+"##,
         );
         assert_eq!(parsed.units, UnitMode::Bits);
         assert!(!parsed.two_lines);
@@ -220,6 +318,13 @@ display_mode = "compact_pill"
         assert!((parsed.smoothing - 0.25).abs() < 1e-9);
         assert_eq!(parsed.style, StyleTheme::LiquidGlass);
         assert_eq!(parsed.display_mode, DisplayMode::CompactPill);
+        assert_eq!(parsed.refresh_ms, 2000);
+        assert!(!parsed.animate);
+        assert_eq!(parsed.accent, Some(Rgba::rgb(0x22, 0xD3, 0xEE)));
+        assert_eq!(parsed.opacity_pct, 82);
+        assert!(!parsed.show_cpu);
+        assert!(parsed.show_ram);
+        assert!(!parsed.show_disk);
     }
 
     #[test]
@@ -232,6 +337,13 @@ display_mode = "compact_pill"
             smoothing: 0.35,
             style: StyleTheme::Orbit,
             display_mode: DisplayMode::NetSpeedOnly,
+            refresh_ms: 2000,
+            animate: false,
+            accent: Some(Rgba::rgb(0xA7, 0xF3, 0xD0)),
+            opacity_pct: 76,
+            show_cpu: false,
+            show_ram: true,
+            show_disk: false,
         };
         let serialized = cfg.to_toml_string();
         let reparsed = AppConfig::parse(&serialized);
@@ -242,6 +354,13 @@ display_mode = "compact_pill"
         assert!((reparsed.smoothing - cfg.smoothing).abs() < 1e-6);
         assert_eq!(reparsed.style, cfg.style);
         assert_eq!(reparsed.display_mode, cfg.display_mode);
+        assert_eq!(reparsed.refresh_ms, cfg.refresh_ms);
+        assert_eq!(reparsed.animate, cfg.animate);
+        assert_eq!(reparsed.accent, cfg.accent);
+        assert_eq!(reparsed.opacity_pct, cfg.opacity_pct);
+        assert_eq!(reparsed.show_cpu, cfg.show_cpu);
+        assert_eq!(reparsed.show_ram, cfg.show_ram);
+        assert_eq!(reparsed.show_disk, cfg.show_disk);
     }
 
     #[test]
@@ -293,6 +412,13 @@ style = "invalid_theme"
             smoothing: 0.2,
             style: StyleTheme::Bento,
             display_mode: DisplayMode::ResourceMonitor,
+            refresh_ms: 1000,
+            animate: true,
+            accent: None,
+            opacity_pct: 100,
+            show_cpu: true,
+            show_ram: true,
+            show_disk: true,
         };
         assert!(cfg.save_atomic_to_path(&path).is_ok());
         let loaded = AppConfig::load_from_path(&path);
@@ -306,6 +432,13 @@ style = "invalid_theme"
             smoothing: 0.0,
             style: StyleTheme::Terminal,
             display_mode: DisplayMode::CompactPill,
+            refresh_ms: 5000,
+            animate: false,
+            accent: Some(Rgba::rgb(0x60, 0xA5, 0xFA)),
+            opacity_pct: 64,
+            show_cpu: false,
+            show_ram: false,
+            show_disk: true,
         };
         assert!(cfg2.save_atomic_to_path(&path).is_ok());
         let loaded2 = AppConfig::load_from_path(&path);
