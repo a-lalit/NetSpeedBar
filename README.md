@@ -1,6 +1,6 @@
 <div align="center">
   <img src="assets/icon.png" alt="NetSpeedBar Icon" width="96" height="96" />
-  <h1>NetSpeedBar v2.2</h1>
+  <h1>NetSpeedBar v2.3</h1>
   <p>
     <strong>A featherweight, native Windows 11 (ARM64 &amp; x86_64) taskbar network &amp; resource monitor with 14 visual theme styles.</strong><br />
     Pure Rust &bull; Win32 + GDI / Direct2D &bull; Zero background runtime &bull; 0 heap allocations/tick
@@ -16,6 +16,15 @@
 </div>
 
 ---
+
+## What's New in v2.3.0
+
+- **Pro Tier & Offline Licensing** — NetSpeedBar is now freemium. The free tier keeps the speedometer, all 7 taskbar positions, and the Neon/Spark/Wave/Tile/Classic styles. **Pro** ($10 one-time) unlocks all 14 visualization styles, Resource Monitor & Compact Card modes, multi-monitor taskbars, and the features below. Licensing is a fully offline `license.key` file — an ECDSA P-256 signature verified via Windows CNG (no new crates, no phone-home, no account).
+- **Data Quota Counter (Pro)** — Tracks per-adapter bytes for today / this ISO week / this month, persisted to `%APPDATA%\NetSpeedBar\usage.dat`, shown in the flyout's new **Data Usage** section.
+- **Latency Probe (Pro)** — Periodic TCP connect-time measurement to a configurable `host:port` (default `1.1.1.1:443`) on a non-blocking socket with a hard timeout — the UI thread never stalls. The flyout shows current ping plus a 60-sample history sparkline.
+- **Threshold Alerts (Pro)** — Configurable speed and link-down thresholds fire Windows toast balloons via a dedicated tray icon, with cooldowns so they can't spam.
+- **Link Status Dot (Pro)** — A small up/down indicator painted in the strip's padding gutter on every style, gated by `show_link_status`.
+- **Multi-Monitor Taskbars (Pro)** — `monitor_index` in `config.toml` or the **Monitor** submenu places the widget on secondary `Shell_SecondaryTrayWnd` bars.
 
 ## What's New in v2.2.0
 
@@ -90,6 +99,17 @@ opacity = 100                # 20..=100 surface opacity percent
 show_cpu = true              # metric visibility toggles
 show_ram = true
 show_disk = true
+monitor_index = 0            # Pro: 0 = primary taskbar, 1.. = secondary monitors
+quota_enabled = false        # Pro: per-adapter today/week/month byte counters
+quota_warn_gb = 0.0          # Pro: warn threshold (0 = off)
+show_link_status = false     # Pro: link up/down dot on the strip
+alert_enabled = false        # Pro: tray-balloon threshold alerts
+alert_down_mbps = 0.0        # Pro: down-speed alert threshold (0 = off)
+alert_up_mbps = 0.0          # Pro: up-speed alert threshold (0 = off)
+alert_link_down_secs = 0     # Pro: seconds link-down before alerting (0 = off)
+latency_enabled = false      # Pro: TCP connect-time ping probe
+latency_target = "1.1.1.1:443"  # Pro: host:port to probe
+latency_interval_ms = 5000   # Pro: 1000..=60000
 ```
 
 ---
@@ -135,8 +155,13 @@ src/
 ├── rate.rs        Pure-Rust delta/elapsed rate math, reset/wrap protection, Auto filter
 ├── format.rs      Zero-allocation StackStr<N> speed & total formatters
 ├── power.rs       EcoQoS, SetCoalescableTimer, session lock / display-off / suspend pause rules
-├── menu.rs        Right-click context menu (Style/Mode/Units/Layout/Adapter) & rich hover tooltip
+├── menu.rs        Right-click context menu (Style/Mode/Units/Layout/Adapter/Monitor/Pro) & hover tooltip
 ├── config.rs      Zero-dependency TOML config parser & atomic writer
+├── quota.rs       Pro: per-adapter usage ledger (today/week/month) with atomic .dat persistence
+├── license.rs     Pro: offline ECDSA P-256 license verify via Windows CNG (license.key)
+├── probe.rs       Pro: non-blocking TCP-connect latency probe + 60-sample history ring
+├── alerts.rs      Pro: pure threshold/link-down alert state machine (cooldowns)
+├── notifyicon.rs  Pro: minimal tray icon used only to deliver alert balloons
 ├── autostart.rs   HKCU\Software\Microsoft\Windows\CurrentVersion\Run toggle
 └── error.rs       Lightweight Result / AppError enum (no unwrap/expect in production)
 ```

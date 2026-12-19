@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+use std::cmp::Ordering;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayoutMode {
     TwoLine,
@@ -160,6 +162,49 @@ pub struct PlacementResult {
     pub x: i32,
     pub y: i32,
     pub visible: bool,
+}
+
+/// Pure ordering key for a discovered taskbar root window.
+///
+/// `is_primary` marks the `Shell_TrayWnd` taskbar (the one on the primary
+/// display); `monitor` is that taskbar's monitor bounds (`MONITORINFO.rcMonitor`)
+/// in physical pixels, used only to order secondaries deterministically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskbarOrderKey {
+    pub is_primary: bool,
+    pub monitor: RectPx,
+}
+
+/// Orders taskbar roots for `monitor_index` selection: the primary taskbar
+/// (`Shell_TrayWnd`) always comes first, then every `Shell_SecondaryTrayWnd`
+/// sorted by monitor position — left-to-right, then top-to-bottom — so the
+/// enumeration order is stable across runs and display reconfiguration.
+pub fn compare_taskbar_order(a: &TaskbarOrderKey, b: &TaskbarOrderKey) -> Ordering {
+    b.is_primary.cmp(&a.is_primary).then_with(|| {
+        (
+            a.monitor.left,
+            a.monitor.top,
+            a.monitor.right,
+            a.monitor.bottom,
+        )
+            .cmp(&(
+                b.monitor.left,
+                b.monitor.top,
+                b.monitor.right,
+                b.monitor.bottom,
+            ))
+    })
+}
+
+/// Resolves a configured `monitor_index` against the number of discovered
+/// taskbar roots. `count == 0` (Explorer not ready / no taskbars) and any
+/// out-of-range index fall back to the primary taskbar (`0`).
+pub const fn resolve_monitor_index(index: usize, count: usize) -> usize {
+    if count == 0 || index >= count {
+        0
+    } else {
+        index
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1053,5 +1098,123 @@ mod tests {
         assert!(x + 340 <= monitor.right - 10);
         assert!(x >= monitor.left + 10);
         assert_eq!(y, anchor.top - 10 - 360);
+    }
+
+    #[test]
+    fn monitor_index_resolution_falls_back_to_primary() {
+        // No taskbars discovered (Explorer restarting) -> primary.
+        assert_eq!(resolve_monitor_index(0, 0), 0);
+        assert_eq!(resolve_monitor_index(3, 0), 0);
+        // In-range indices pass through unchanged.
+        assert_eq!(resolve_monitor_index(0, 1), 0);
+        assert_eq!(resolve_monitor_index(1, 3), 1);
+        assert_eq!(resolve_monitor_index(2, 3), 2);
+        // Out-of-range -> primary (0), not clamped to the last secondary.
+        assert_eq!(resolve_monitor_index(3, 3), 0);
+        assert_eq!(resolve_monitor_index(99, 2), 0);
+    }
+
+    #[test]
+    fn taskbar_ordering_primary_first_then_left_to_right() {
+        let mon_left = RectPx {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        let mon_right = RectPx {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let mon_above = RectPx {
+            left: 0,
+            top: -1080,
+            right: 1920,
+            bottom: 0,
+        };
+
+        let primary = TaskbarOrderKey {
+            is_primary: true,
+            monitor: mon_right,
+        };
+        let secondary_left = TaskbarOrderKey {
+            is_primary: false,
+            monitor: mon_left,
+        };
+        let secondary_above = TaskbarOrderKey {
+            is_primary: false,
+            monitor: mon_above,
+        };
+
+        // Primary always sorts before every secondary, regardless of position.
+        assert_eq!(
+            compare_taskbar_order(&primary, &secondary_left),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_taskbar_order(&secondary_left, &primary),
+            Ordering::Greater
+        );
+        // Among secondaries: left-to-right first, then top-to-bottom.
+        assert_eq!(
+            compare_taskbar_order(&secondary_left, &secondary_above),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_taskbar_order(&secondary_above, &secondary_left),
+            Ordering::Greater
+        );
+        assert_eq!(compare_taskbar_order(&primary, &primary), Ordering::Equal);
+    }
+
+    #[test]
+    fn placement_on_secondary_monitor_negative_coordinates() {
+        // Secondary monitor to the LEFT of the primary: monitor rect has
+        // negative X. The engine is coordinate-agnostic; NearTray must anchor
+        // left of the tray inside that monitor's own taskbar rect.
+        let mut input = v2_input(TaskbarAnchor::NearTray, BOTTOM_BAR, Some(TRAY_RIGHT));
+        input.monitor = RectPx {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        input.taskbar = RectPx {
+            left: -1920,
+            top: 1032,
+            right: 0,
+            bottom: 1080,
+        };
+        input.tray = Some(RectPx {
+            left: -300,
+            top: 1032,
+            right: 0,
+            bottom: 1080,
+        });
+        let r = compute_taskbar_placement_v2(input);
+        assert!(r.visible);
+        assert_eq!(r.x, -300 - 8 - 84);
+        assert_eq!(r.y, 1032 + (48 - 44) / 2);
+
+        // FloatingDesktop clamps inside the secondary monitor bounds.
+        let mut input = v2_input(TaskbarAnchor::FloatingDesktop, BOTTOM_BAR, Some(TRAY_RIGHT));
+        input.monitor = RectPx {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        input.taskbar = RectPx {
+            left: -1920,
+            top: 1032,
+            right: 0,
+            bottom: 1080,
+        };
+        let r = compute_taskbar_placement_v2(input);
+        assert!(r.visible);
+        assert_eq!(r.x, -1920 + (1920 - 84) / 2);
+        assert_eq!(r.y, 1032 - 8 - 44);
     }
 }

@@ -9,8 +9,8 @@ use crate::history::ResourceHistory;
 use crate::layout::{LayoutMetrics, LayoutMode, RectPx};
 use crate::rate::{AdapterInfo, AdapterRate};
 use crate::resources::{
-    DisplayMode, ResourceSnapshot, SessionStats, format_gb_pair, format_int, format_net_compact,
-    format_pct,
+    DisplayMode, LATENCY_HISTORY_LEN, LatencyView, ResourceSnapshot, SessionStats, UsageView,
+    format_gb_pair, format_int, format_net_compact, format_pct,
 };
 use crate::theme::{Rgba, StyleOptions, StyleTheme, ThemePalette};
 
@@ -26,6 +26,27 @@ pub struct FlyoutView<'a> {
     pub adapters: &'a [AdapterInfo],
     pub rates: &'a [AdapterRate],
     pub options: StyleOptions,
+    /// v2.3 Pro: data-quota totals, present only when enabled + licensed.
+    pub usage: Option<&'a UsageView>,
+    /// v2.3 Pro: latency probe history, present only when enabled + licensed.
+    pub latency: Option<&'a LatencyView>,
+}
+
+/// DIP height of the v2.3 Pro usage/latency band inside the shared flyout
+/// footer (0 when neither section is present, keeping the free-tier layout
+/// pixel-identical to v2.2).
+fn pro_band_dip(view: &FlyoutView<'_>) -> i32 {
+    match (view.usage.is_some(), view.latency.is_some()) {
+        (true, _) => 76,
+        (false, true) => 56,
+        (false, false) => 0,
+    }
+}
+
+/// Total flyout height in DIP for the given view: base height plus the Pro
+/// band when usage and/or latency sections are present.
+pub fn flyout_height_dip(view: &FlyoutView<'_>) -> i32 {
+    FLYOUT_HEIGHT_DIP + pro_band_dip(view)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -679,6 +700,21 @@ fn fill_net_up_series(history: &ResourceHistory, out: &mut [f32; 48]) -> usize {
     n
 }
 
+/// Writes a u32 as decimal digits into a `StackStr` (zero heap allocations).
+fn push_u32_str<const N: usize>(out: &mut StackStr<N>, mut v: u32) {
+    let mut tmp = [0u8; 10];
+    let mut i = tmp.len();
+    loop {
+        i -= 1;
+        tmp[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    out.push_bytes(&tmp[i..]);
+}
+
 fn scale_px(dip: i32, dpi: u32) -> i32 {
     (dip * dpi.max(96) as i32 + 48) / 96
 }
@@ -778,8 +814,55 @@ fn resource_load_pct(snap: &ResourceSnapshot, options: StyleOptions) -> f32 {
 }
 
 /// Renders the compact Windows 11 taskbar strip in the active Figma style concept.
+/// Thin wrapper: runs the style pass, then paints the v2.3 Pro link-status dot
+/// once on top so every style/mode (including the early-return Terminal/Tile
+/// layouts and transparent Classic) gets it from a single injection point.
 #[allow(clippy::too_many_arguments)]
 pub fn render_taskbar_strip(
+    pixels: &mut [u32],
+    width: i32,
+    height: i32,
+    metrics: LayoutMetrics,
+    style: StyleTheme,
+    display_mode: DisplayMode,
+    system_light_taskbar: bool,
+    units: UnitMode,
+    snap: &ResourceSnapshot,
+    history: &ResourceHistory,
+    options: StyleOptions,
+    text_cmds: &mut TextCmdList,
+) {
+    render_taskbar_strip_inner(
+        pixels,
+        width,
+        height,
+        metrics,
+        style,
+        display_mode,
+        system_light_taskbar,
+        units,
+        snap,
+        history,
+        options,
+        text_cmds,
+    );
+    if options.show_link {
+        let pal = style.palette(system_light_taskbar).with_options(options);
+        let mut canvas = Canvas::new(pixels, width, height);
+        draw_link_status_dot(
+            &mut canvas,
+            width,
+            height,
+            metrics.dpi,
+            style,
+            &pal,
+            snap.net_link_up,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_taskbar_strip_inner(
     pixels: &mut [u32],
     width: i32,
     height: i32,
@@ -1328,6 +1411,48 @@ pub fn render_taskbar_strip(
             }
         }
     }
+}
+
+/// Semantic link-status colors (match the Heat Map ramp endpoints so they read
+/// consistently on every theme and on light/dark taskbars).
+const LINK_UP_COLOR: Rgba = Rgba::rgb(0x22, 0xC5, 0x5E);
+const LINK_DOWN_COLOR: Rgba = Rgba::rgb(0xEF, 0x44, 0x44);
+
+/// v2.3 Pro: ~6 px link-status dot pinned to the vertical center of the right
+/// padding gutter (`text_right = width - pad - 2`, so the dot's left edge at
+/// `width - 1 - 2r` never overlaps right-aligned strip text). A thin palette
+/// ring keeps it visible on Classic's transparent strip and over cards.
+fn draw_link_status_dot(
+    canvas: &mut Canvas<'_>,
+    width: i32,
+    height: i32,
+    dpi: u32,
+    style: StyleTheme,
+    pal: &ThemePalette,
+    link_up: bool,
+) {
+    let s = |dip: i32| scale_px(dip, dpi);
+    // Right padding gutter is `pad + 2` px wide (`text_right = width - pad - 2`);
+    // cap the radius so the dot always fits inside it at any DPI.
+    let pad = s(5).max(3);
+    let r = s(3).max(2).min((pad + 1) / 2);
+    if width < s(24) || height < s(16) || r * 2 + s(4) > width {
+        return;
+    }
+    let cx = width - 1 - r;
+    let cy = height / 2;
+    let ring = if style == StyleTheme::Classic {
+        pal.text_muted
+    } else {
+        pal.border
+    };
+    let fill = if link_up {
+        LINK_UP_COLOR
+    } else {
+        LINK_DOWN_COLOR
+    };
+    canvas.fill_circle(cx as f32, cy as f32, (r + s(1).max(1)) as f32, ring);
+    canvas.fill_circle(cx as f32, cy as f32, r as f32, fill);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1987,11 +2112,13 @@ pub fn render_resource_flyout(
         );
     }
 
+    // The v2.3 Pro band grows the footer upward; shrink the body by the same
+    // amount so every style's content area stays pixel-identical to v2.2.
     let body = RectPx {
         left: pad,
         top: s(40),
         right: width - pad,
-        bottom: height - pad - s(78),
+        bottom: height - pad - s(78) - s(pro_band_dip(view)),
     };
 
     let mut cpu_buf = [0.0f32; 48];
@@ -2181,7 +2308,10 @@ fn draw_flyout_footer(
     text: &mut TextCmdList,
 ) {
     let s = |dip: i32| scale_px(dip, dpi);
-    let footer_h = s(76);
+    // v2.3 Pro: the usage/latency band extends the footer upward between the
+    // session stats and the ranked adapter rows.
+    let pro_extra = s(pro_band_dip(view));
+    let footer_h = s(76) + pro_extra;
     let top = height - pad - footer_h;
     canvas.draw_line(
         pad as f32,
@@ -2277,6 +2407,19 @@ fn draw_flyout_footer(
         pal.accent_secondary,
     );
 
+    // v2.3 Pro sections sit after the session stats and before the per-adapter
+    // breakdown; drawn first so they win the TextCmdList budget over the
+    // ranked adapter speed rows if the cap is ever reached.
+    if pro_extra > 0 {
+        let band = RectPx {
+            left: pad,
+            top: top + s(58),
+            right: width - pad,
+            bottom: top + s(58) + pro_extra,
+        };
+        draw_flyout_pro_band(canvas, band, dpi, pal, view, text);
+    }
+
     let mut ranked = [usize::MAX; 2];
     for slot in 0..ranked.len() {
         let mut best = usize::MAX;
@@ -2314,7 +2457,9 @@ fn draw_flyout_footer(
         speeds.push_bytes("  ↑ ".as_bytes());
         let up = format_speed(rate.up_bps, UnitMode::Bytes);
         speeds.push_bytes(up.as_str().as_bytes());
-        let y = top + s(58) + line as i32 * s(11);
+        // Keep the free-tier row position pixel-identical when no Pro band is shown.
+        let row_gap = if pro_extra > 0 { s(2) } else { 0 };
+        let y = top + s(58) + pro_extra + row_gap + line as i32 * s(11);
         text.push(
             name,
             RectPx {
@@ -2343,6 +2488,256 @@ fn draw_flyout_footer(
             TextAlign::Right,
             pal.accent_primary,
         );
+    }
+}
+
+/// v2.3 Pro band inside the shared flyout footer: DATA USAGE totals +
+/// per-adapter today bytes, and/or LATENCY probe readout + RTT sparkline.
+/// Drawn as one card so it matches the existing footer/net-footer styling.
+fn draw_flyout_pro_band(
+    canvas: &mut Canvas<'_>,
+    band: RectPx,
+    dpi: u32,
+    pal: &ThemePalette,
+    view: &FlyoutView<'_>,
+    text: &mut TextCmdList,
+) {
+    let s = |dip: i32| scale_px(dip, dpi);
+    if band.width() < s(120) || band.height() < s(30) {
+        return;
+    }
+    canvas.fill_rounded_rect(band, s(8) as f32, pal.card_bg);
+    canvas.stroke_rounded_rect(band, s(8) as f32, 1.0, pal.border);
+
+    let inner = s(8);
+    let content = RectPx {
+        left: band.left + inner,
+        top: band.top + inner,
+        right: band.right - inner,
+        bottom: band.bottom - inner,
+    };
+
+    match (view.usage, view.latency) {
+        (Some(usage), Some(latency)) => {
+            // Side-by-side: usage gets the wider share (adapter names + totals),
+            // latency gets a compact readout + sparkline column.
+            let gap = s(10);
+            let lat_w = (band.width() * 33 / 100).max(s(92)).min(s(118));
+            let split = content.right - lat_w - gap;
+            draw_usage_section(
+                RectPx {
+                    left: content.left,
+                    top: content.top,
+                    right: split,
+                    bottom: content.bottom,
+                },
+                dpi,
+                pal,
+                usage,
+                view.adapters,
+                text,
+            );
+            draw_latency_section(
+                canvas,
+                RectPx {
+                    left: split + gap,
+                    top: content.top,
+                    right: content.right,
+                    bottom: content.bottom,
+                },
+                dpi,
+                pal,
+                latency,
+                text,
+            );
+        }
+        (Some(usage), None) => {
+            draw_usage_section(content, dpi, pal, usage, view.adapters, text);
+        }
+        (None, Some(latency)) => {
+            draw_latency_section(canvas, content, dpi, pal, latency, text);
+        }
+        (None, None) => {}
+    }
+}
+
+/// "DATA USAGE" header, `Today X · 7d Y · 30d Z` totals row, then up to 4
+/// per-adapter rows (name + today's bytes) matched by `UsageRow.if_index`.
+#[allow(clippy::too_many_arguments)]
+fn draw_usage_section(
+    rect: RectPx,
+    dpi: u32,
+    pal: &ThemePalette,
+    usage: &UsageView,
+    adapters: &[crate::rate::AdapterInfo],
+    text: &mut TextCmdList,
+) {
+    let s = |dip: i32| scale_px(dip, dpi);
+    text.push(
+        "DATA USAGE",
+        RectPx {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.top + s(11),
+        },
+        s(8),
+        true,
+        false,
+        TextAlign::Left,
+        pal.text_muted,
+    );
+
+    let mut totals = StackStr::<48>::empty();
+    totals.push_bytes("Today ".as_bytes());
+    let today = format_total_bytes(usage.total_today);
+    totals.push_bytes(today.as_str().as_bytes());
+    totals.push_bytes("  ·  7d ".as_bytes());
+    let week = format_total_bytes(usage.total_week);
+    totals.push_bytes(week.as_str().as_bytes());
+    totals.push_bytes("  ·  30d ".as_bytes());
+    let month = format_total_bytes(usage.total_month);
+    totals.push_bytes(month.as_str().as_bytes());
+    text.push(
+        totals.as_str(),
+        RectPx {
+            left: rect.left,
+            top: rect.top + s(12),
+            right: rect.right,
+            bottom: rect.top + s(24),
+        },
+        s(8),
+        false,
+        false,
+        TextAlign::Left,
+        pal.text_primary,
+    );
+
+    // Per-adapter rows: collapse first when space or the text-command budget
+    // runs out; the totals line above is always emitted. Metrics are tuned so
+    // up to 4 rows fit inside the 76 dip band (offsets 24/33/42/51 + 8 px).
+    let rows_top = rect.top + s(24);
+    let pitch = s(9);
+    let row_h = s(8);
+    let mut shown = 0usize;
+    let row_count = usage.row_count.min(usage.rows.len());
+    for row in usage.rows.iter().take(row_count) {
+        if shown >= 4 {
+            break;
+        }
+        let y = rows_top + shown as i32 * pitch;
+        if y + row_h > rect.bottom - s(1) {
+            break;
+        }
+        if text.as_slice().len() + 2 > MAX_TEXT_CMDS {
+            break;
+        }
+        let Some(adapter) = adapters.iter().find(|a| a.index == row.if_index) else {
+            continue;
+        };
+        let mut bytes = StackStr::<16>::empty();
+        let tb = format_total_bytes(row.today);
+        bytes.push_bytes(tb.as_str().as_bytes());
+        let mid = i32::midpoint(rect.left, rect.right);
+        text.push(
+            adapter.name.as_str(),
+            RectPx {
+                left: rect.left,
+                top: y,
+                right: mid,
+                bottom: y + row_h,
+            },
+            s(8),
+            true,
+            false,
+            TextAlign::Left,
+            pal.text_primary,
+        );
+        text.push(
+            bytes.as_str(),
+            RectPx {
+                left: mid,
+                top: y,
+                right: rect.right,
+                bottom: y + row_h,
+            },
+            s(8),
+            false,
+            true,
+            TextAlign::Right,
+            pal.accent_primary,
+        );
+        shown += 1;
+    }
+}
+
+/// "LATENCY" header, `Ping N ms` readout (or `Ping —` placeholder), and a
+/// normalized sparkline of the probe RTT history (oldest -> newest).
+fn draw_latency_section(
+    canvas: &mut Canvas<'_>,
+    rect: RectPx,
+    dpi: u32,
+    pal: &ThemePalette,
+    latency: &LatencyView,
+    text: &mut TextCmdList,
+) {
+    let s = |dip: i32| scale_px(dip, dpi);
+    text.push(
+        "LATENCY",
+        RectPx {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.top + s(11),
+        },
+        s(8),
+        true,
+        false,
+        TextAlign::Left,
+        pal.text_muted,
+    );
+
+    let mut val = StackStr::<16>::empty();
+    if latency.len > 0 && latency.rtt_ms > 0.0 {
+        val.push_bytes("Ping ".as_bytes());
+        push_u32_str(&mut val, latency.rtt_ms.round().clamp(0.0, 9999.0) as u32);
+        val.push_bytes(" ms".as_bytes());
+    } else {
+        val.push_bytes("Ping —".as_bytes());
+    }
+    text.push(
+        val.as_str(),
+        RectPx {
+            left: rect.left,
+            top: rect.top + s(12),
+            right: rect.right,
+            bottom: rect.top + s(27),
+        },
+        s(11),
+        true,
+        false,
+        TextAlign::Left,
+        pal.text_primary,
+    );
+
+    let n = latency.len.min(LATENCY_HISTORY_LEN);
+    if n > 1 {
+        let mut norm = [0.0f32; LATENCY_HISTORY_LEN];
+        let mut max = 0.0f32;
+        for &v in &latency.history[..n] {
+            max = max.max(v);
+        }
+        let scale = if max > 0.0 { max } else { 1.0 };
+        for (i, &v) in latency.history[..n].iter().enumerate() {
+            norm[i] = (v / scale).clamp(0.0, 1.0);
+        }
+        let spark = RectPx {
+            left: rect.left,
+            top: rect.top + s(30),
+            right: rect.right,
+            bottom: rect.bottom - s(2),
+        };
+        canvas.draw_sparkline(spark, &norm[..n], pal.accent_secondary, 120);
     }
 }
 
@@ -4304,6 +4699,7 @@ mod tests {
             net_down_bps: 18_500_000.0,
             net_total_in_bytes: 1_250_000_000,
             net_total_out_bytes: 340_000_000,
+            net_link_up: true,
         };
         let mut hist = ResourceHistory::new();
         for i in 0..36 {
@@ -4334,6 +4730,8 @@ mod tests {
             adapters: &[],
             rates: &[],
             options,
+            usage: None,
+            latency: None,
         };
 
         for style in StyleTheme::ALL {
@@ -4383,5 +4781,173 @@ mod tests {
                 "style {style:?} drew empty flyout"
             );
         }
+    }
+
+    #[test]
+    fn flyout_renders_pro_usage_latency_and_link_dot() {
+        let (snap, hist) = sample_state();
+        let metrics = compute_layout_metrics(48, 96, true);
+        let mut cmds = TextCmdList::new();
+
+        let adapters = [
+            crate::rate::AdapterInfo {
+                luid: 1,
+                index: 7,
+                name: "Ethernet".to_string(),
+                description: String::new(),
+                if_type: 6,
+                oper_status_up: true,
+                is_loopback: false,
+                is_tunnel: false,
+                is_hardware: true,
+            },
+            crate::rate::AdapterInfo {
+                luid: 2,
+                index: 9,
+                name: "Wi-Fi".to_string(),
+                description: String::new(),
+                if_type: 71,
+                oper_status_up: true,
+                is_loopback: false,
+                is_tunnel: false,
+                is_hardware: true,
+            },
+        ];
+
+        let mut usage = UsageView {
+            total_today: 1_500_000_000,
+            total_week: 8_400_000_000,
+            total_month: 30_100_000_000,
+            row_count: 3,
+            ..Default::default()
+        };
+        usage.rows[0] = crate::resources::UsageRow {
+            if_index: 7,
+            today: 900_000_000,
+            week: 5_000_000_000,
+            month: 18_000_000_000,
+        };
+        usage.rows[1] = crate::resources::UsageRow {
+            if_index: 9,
+            today: 600_000_000,
+            week: 3_400_000_000,
+            month: 12_100_000_000,
+        };
+        usage.rows[2] = crate::resources::UsageRow {
+            if_index: 99, // unmatched on purpose: must be skipped
+            today: 1,
+            week: 1,
+            month: 1,
+        };
+
+        let mut latency = LatencyView {
+            rtt_ms: 23.0,
+            len: LATENCY_HISTORY_LEN,
+            ..Default::default()
+        };
+        for (i, slot) in latency.history.iter_mut().enumerate() {
+            *slot = 8.0 + (i % 17) as f32;
+        }
+
+        let view = FlyoutView {
+            snap: &snap,
+            history: &hist,
+            session: SessionStats::default(),
+            adapters: &adapters,
+            rates: &[],
+            options: StyleOptions::default(),
+            usage: Some(&usage),
+            latency: Some(&latency),
+        };
+        let fly_h = flyout_height_dip(&view);
+        assert!(fly_h > FLYOUT_HEIGHT_DIP);
+
+        for style in StyleTheme::ALL {
+            let mut fbuf = vec![0u32; (FLYOUT_WIDTH_DIP * fly_h) as usize];
+            render_resource_flyout(
+                &mut fbuf,
+                FLYOUT_WIDTH_DIP,
+                fly_h,
+                96,
+                style,
+                false,
+                UnitMode::Bytes,
+                &view,
+                &mut cmds,
+            );
+            assert!(
+                cmds.as_slice().len() <= MAX_TEXT_CMDS,
+                "style {style:?} exceeded text budget"
+            );
+            assert!(
+                cmds.as_slice()
+                    .iter()
+                    .any(|c| c.text.as_str().contains("Today")),
+                "style {style:?} missing usage totals"
+            );
+            assert!(
+                cmds.as_slice()
+                    .iter()
+                    .any(|c| c.text.as_str().contains("Ping 23 ms")),
+                "style {style:?} missing latency readout"
+            );
+            assert!(
+                fbuf.iter().any(|&p| (p >> 24) > 200),
+                "style {style:?} drew empty pro flyout"
+            );
+        }
+
+        // Empty latency history falls back to the "Ping —" placeholder.
+        let latency_empty = LatencyView::default();
+        let view_empty = FlyoutView {
+            usage: None,
+            latency: Some(&latency_empty),
+            ..view
+        };
+        let mut fbuf = vec![0u32; (FLYOUT_WIDTH_DIP * flyout_height_dip(&view_empty)) as usize];
+        render_resource_flyout(
+            &mut fbuf,
+            FLYOUT_WIDTH_DIP,
+            flyout_height_dip(&view_empty),
+            96,
+            StyleTheme::Classic,
+            false,
+            UnitMode::Bytes,
+            &view_empty,
+            &mut cmds,
+        );
+        assert!(
+            cmds.as_slice()
+                .iter()
+                .any(|c| c.text.as_str().contains("Ping —")),
+            "empty latency did not render placeholder"
+        );
+
+        // Link-status dot renders on the strip for every style when enabled.
+        let link_options = StyleOptions {
+            show_link: true,
+            ..Default::default()
+        };
+        let (w, h) =
+            taskbar_widget_size(metrics, StyleTheme::Classic, DisplayMode::ResourceMonitor);
+        let mut buf = vec![0u32; (w * h) as usize];
+        render_taskbar_strip(
+            &mut buf,
+            w,
+            h,
+            metrics,
+            StyleTheme::Classic,
+            DisplayMode::ResourceMonitor,
+            false,
+            UnitMode::Bytes,
+            &snap,
+            &hist,
+            link_options,
+            &mut cmds,
+        );
+        assert!(
+            buf.iter().any(|&p| (p >> 24) > 200),
+            "link dot strip drew empty"
+        );
     }
 }

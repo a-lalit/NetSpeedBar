@@ -17,14 +17,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use crate::draw::{
-    FLYOUT_HEIGHT_DIP, FLYOUT_WIDTH_DIP, FlyoutView, TextCmdList, render_resource_flyout,
+    FLYOUT_WIDTH_DIP, FlyoutView, TextCmdList, flyout_height_dip, render_resource_flyout,
 };
 use crate::error::{AppError, Result};
 use crate::format::UnitMode;
 use crate::history::HistorySignature;
 use crate::layout::{RectPx, compute_flyout_placement};
 use crate::render::{DibSurface, GdiTextOverlay, TaskbarTheme, present_dib};
-use crate::resources::{ResourceSnapshot, SessionStats};
+use crate::resources::{LatencyView, ResourceSnapshot, SessionStats, UsageView};
 use crate::theme::{StyleOptions, StyleTheme};
 
 static FLYOUT_CLASS_REGISTERED: OnceLock<bool> = OnceLock::new();
@@ -95,6 +95,10 @@ struct FlyoutFrameKey {
     session: SessionStats,
     adapter_sig: u64,
     history: HistorySignature,
+    /// v2.3 Pro: usage/latency views are `Copy` + `PartialEq`, so they fingerprint
+    /// directly — the flyout repaints when quota counters or RTT samples move.
+    usage: Option<UsageView>,
+    latency: Option<LatencyView>,
 }
 
 impl FlyoutFrameKey {
@@ -115,6 +119,8 @@ impl FlyoutFrameKey {
             session: view.session,
             adapter_sig: adapter_signature(view.adapters, view.rates),
             history: view.history.signature(),
+            usage: view.usage.copied(),
+            latency: view.latency.copied(),
         }
     }
 }
@@ -225,7 +231,7 @@ impl FlyoutWindow {
     ) -> Result<()> {
         let dpi = dpi.max(96);
         let w = (FLYOUT_WIDTH_DIP * dpi as i32 + 48) / 96;
-        let h = (FLYOUT_HEIGHT_DIP * dpi as i32 + 48) / 96;
+        let h = (flyout_height_dip(view) * dpi as i32 + 48) / 96;
 
         let mut anchor_rc = RECT::default();
         // SAFETY: Reading screen bounds of the taskbar anchor widget.
@@ -290,7 +296,7 @@ impl FlyoutWindow {
         }
         let dpi = dpi.max(96);
         let w = (FLYOUT_WIDTH_DIP * dpi as i32 + 48) / 96;
-        let h = (FLYOUT_HEIGHT_DIP * dpi as i32 + 48) / 96;
+        let h = (flyout_height_dip(view) * dpi as i32 + 48) / 96;
         let key = FlyoutFrameKey::current(dpi, theme, style, units, view);
         if self.last_key == Some(key) {
             return Ok(());

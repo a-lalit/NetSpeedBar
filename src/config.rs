@@ -55,6 +55,17 @@ pub struct AppConfig {
     pub show_cpu: bool,
     pub show_ram: bool,
     pub show_disk: bool,
+    pub monitor_index: u32,
+    pub quota_enabled: bool,
+    pub quota_warn_gb: f64,
+    pub show_link_status: bool,
+    pub alert_enabled: bool,
+    pub alert_down_mbps: f64,
+    pub alert_up_mbps: f64,
+    pub alert_link_down_secs: u32,
+    pub latency_enabled: bool,
+    pub latency_target: String,
+    pub latency_interval_ms: u32,
 }
 
 impl Default for AppConfig {
@@ -75,6 +86,17 @@ impl Default for AppConfig {
             show_cpu: true,
             show_ram: true,
             show_disk: true,
+            monitor_index: 0,
+            quota_enabled: false,
+            quota_warn_gb: 0.0,
+            show_link_status: true,
+            alert_enabled: false,
+            alert_down_mbps: 0.0,
+            alert_up_mbps: 0.0,
+            alert_link_down_secs: 30,
+            latency_enabled: false,
+            latency_target: String::from("1.1.1.1:443"),
+            latency_interval_ms: 5000,
         }
     }
 }
@@ -87,6 +109,7 @@ impl AppConfig {
             show_cpu: self.show_cpu,
             show_ram: self.show_ram,
             show_disk: self.show_disk,
+            show_link: self.show_link_status,
         }
     }
 
@@ -202,6 +225,59 @@ impl AppConfig {
                 "show_disk" => {
                     cfg.show_disk = parse_bool(val);
                 }
+                "monitor_index" | "monitor" | "taskbar_index" => {
+                    if let Ok(idx) = val.parse::<u32>() {
+                        cfg.monitor_index = idx.min(15);
+                    }
+                }
+                "quota_enabled" | "quota" => {
+                    cfg.quota_enabled = parse_bool(val);
+                }
+                "quota_warn_gb" | "quota_warn" => {
+                    if let Ok(gb) = val.parse::<f64>()
+                        && gb.is_finite()
+                    {
+                        cfg.quota_warn_gb = gb.clamp(0.0, 1_000_000.0);
+                    }
+                }
+                "show_link_status" | "link_status" => {
+                    cfg.show_link_status = parse_bool(val);
+                }
+                "alert_enabled" | "alerts" => {
+                    cfg.alert_enabled = parse_bool(val);
+                }
+                "alert_down_mbps" | "alert_down" => {
+                    if let Ok(mbps) = val.parse::<f64>()
+                        && mbps.is_finite()
+                    {
+                        cfg.alert_down_mbps = mbps.clamp(0.0, 1_000_000.0);
+                    }
+                }
+                "alert_up_mbps" | "alert_up" => {
+                    if let Ok(mbps) = val.parse::<f64>()
+                        && mbps.is_finite()
+                    {
+                        cfg.alert_up_mbps = mbps.clamp(0.0, 1_000_000.0);
+                    }
+                }
+                "alert_link_down_secs" | "link_down_secs" => {
+                    if let Ok(secs) = val.parse::<u32>() {
+                        cfg.alert_link_down_secs = secs.clamp(5, 3600);
+                    }
+                }
+                "latency_enabled" | "latency" => {
+                    cfg.latency_enabled = parse_bool(val);
+                }
+                "latency_target" | "latency_host" => {
+                    if !val.is_empty() && val.len() <= 64 {
+                        cfg.latency_target = String::from(val);
+                    }
+                }
+                "latency_interval_ms" | "latency_interval" => {
+                    if let Ok(ms) = val.parse::<u32>() {
+                        cfg.latency_interval_ms = ms.clamp(1000, 60_000);
+                    }
+                }
                 _ => {}
             }
         }
@@ -235,12 +311,31 @@ impl AppConfig {
         let show_cpu_str = if self.show_cpu { "true" } else { "false" };
         let show_ram_str = if self.show_ram { "true" } else { "false" };
         let show_disk_str = if self.show_disk { "true" } else { "false" };
+        let quota_str = if self.quota_enabled { "true" } else { "false" };
+        let link_str = if self.show_link_status {
+            "true"
+        } else {
+            "false"
+        };
+        let alert_str = if self.alert_enabled { "true" } else { "false" };
+        let latency_str = if self.latency_enabled {
+            "true"
+        } else {
+            "false"
+        };
         format!(
-            "# NetSpeedBar v2 configuration\nunits = \"{units_str}\"\nlayout = \"{layout_str}\"\nposition = \"{position_str}\"\nadapter = \"{adapter_line}\"\noffset_dip = {}\nsmoothing = {:.2}\nstyle = \"{style_str}\"\ndisplay_mode = \"{mode_str}\"\nrefresh_ms = {}\nanimate = {animate_str}\naccent = \"{accent_str}\"\nopacity = {}\nshow_cpu = {show_cpu_str}\nshow_ram = {show_ram_str}\nshow_disk = {show_disk_str}\n",
+            "# NetSpeedBar v2 configuration\nunits = \"{units_str}\"\nlayout = \"{layout_str}\"\nposition = \"{position_str}\"\nadapter = \"{adapter_line}\"\noffset_dip = {}\nsmoothing = {:.2}\nstyle = \"{style_str}\"\ndisplay_mode = \"{mode_str}\"\nrefresh_ms = {}\nanimate = {animate_str}\naccent = \"{accent_str}\"\nopacity = {}\nshow_cpu = {show_cpu_str}\nshow_ram = {show_ram_str}\nshow_disk = {show_disk_str}\nmonitor_index = {}\nquota_enabled = {quota_str}\nquota_warn_gb = {:.1}\nshow_link_status = {link_str}\nalert_enabled = {alert_str}\nalert_down_mbps = {:.1}\nalert_up_mbps = {:.1}\nalert_link_down_secs = {}\nlatency_enabled = {latency_str}\nlatency_target = \"{}\"\nlatency_interval_ms = {}\n",
             self.offset_dip.clamp(0, 200),
             self.smoothing.clamp(0.0, 0.90),
             self.refresh_ms.clamp(250, 10_000),
             self.opacity_pct.clamp(20, 100),
+            self.monitor_index.min(15),
+            self.quota_warn_gb.clamp(0.0, 1_000_000.0),
+            self.alert_down_mbps.clamp(0.0, 1_000_000.0),
+            self.alert_up_mbps.clamp(0.0, 1_000_000.0),
+            self.alert_link_down_secs.clamp(5, 3600),
+            self.latency_target,
+            self.latency_interval_ms.clamp(1000, 60_000),
         )
     }
 
@@ -357,6 +452,7 @@ show_disk = false
             show_cpu: false,
             show_ram: true,
             show_disk: false,
+            ..AppConfig::default()
         };
         let serialized = cfg.to_toml_string();
         let reparsed = AppConfig::parse(&serialized);
@@ -434,6 +530,7 @@ style = "invalid_theme"
             show_cpu: true,
             show_ram: true,
             show_disk: true,
+            ..AppConfig::default()
         };
         assert!(cfg.save_atomic_to_path(&path).is_ok());
         let loaded = AppConfig::load_from_path(&path);
@@ -455,6 +552,7 @@ style = "invalid_theme"
             show_cpu: false,
             show_ram: false,
             show_disk: true,
+            ..AppConfig::default()
         };
         assert!(cfg2.save_atomic_to_path(&path).is_ok());
         let loaded2 = AppConfig::load_from_path(&path);
@@ -493,6 +591,52 @@ style = "invalid_theme"
         );
         // Legacy configs without the key keep the default.
         assert_eq!(AppConfig::parse("").position, TaskbarAnchor::NearTray);
+    }
+
+    #[test]
+    fn v23_keys_parse_and_round_trip() {
+        let cfg = AppConfig::parse(
+            r#"
+monitor_index = 2
+quota_enabled = true
+quota_warn_gb = 150.5
+show_link_status = false
+alert_enabled = true
+alert_down_mbps = 10.5
+alert_up_mbps = 5.25
+alert_link_down_secs = 45
+latency_enabled = true
+latency_target = "192.168.1.1:80"
+latency_interval_ms = 3000
+"#,
+        );
+        assert_eq!(cfg.monitor_index, 2);
+        assert!(cfg.quota_enabled);
+        assert!((cfg.quota_warn_gb - 150.5).abs() < 1e-6);
+        assert!(!cfg.show_link_status);
+        assert!(cfg.alert_enabled);
+        assert!((cfg.alert_down_mbps - 10.5).abs() < 1e-6);
+        assert!((cfg.alert_up_mbps - 5.25).abs() < 1e-6);
+        assert_eq!(cfg.alert_link_down_secs, 45);
+        assert!(cfg.latency_enabled);
+        assert_eq!(cfg.latency_target, "192.168.1.1:80");
+        assert_eq!(cfg.latency_interval_ms, 3000);
+
+        let reparsed = AppConfig::parse(&cfg.to_toml_string());
+        assert_eq!(reparsed.monitor_index, cfg.monitor_index);
+        assert_eq!(reparsed.quota_enabled, cfg.quota_enabled);
+        assert_eq!(reparsed.show_link_status, cfg.show_link_status);
+        assert_eq!(reparsed.alert_enabled, cfg.alert_enabled);
+        assert_eq!(reparsed.latency_enabled, cfg.latency_enabled);
+        assert_eq!(reparsed.latency_target, cfg.latency_target);
+
+        // Out-of-range values clamp; unknown target lengths rejected.
+        let clamped = AppConfig::parse(
+            "monitor_index = 99\nalert_link_down_secs = 1\nlatency_interval_ms = 10\n",
+        );
+        assert_eq!(clamped.monitor_index, 15);
+        assert_eq!(clamped.alert_link_down_secs, 5);
+        assert_eq!(clamped.latency_interval_ms, 1000);
     }
 
     #[test]

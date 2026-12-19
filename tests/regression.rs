@@ -38,6 +38,7 @@ fn sample_state() -> (ResourceSnapshot, ResourceHistory) {
         net_down_bps: 18_500_000.0,
         net_total_in_bytes: 1_250_000_000,
         net_total_out_bytes: 340_000_000,
+        net_link_up: true,
     };
     let mut hist = ResourceHistory::new();
     for i in 0..HISTORY_LEN {
@@ -155,6 +156,8 @@ fn flyout_render_is_deterministic_bounded_and_has_visible_surface() {
         adapters: &[],
         rates: &[],
         options,
+        usage: None,
+        latency: None,
     };
     let mut renders = 0usize;
 

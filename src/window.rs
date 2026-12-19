@@ -30,6 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
+use crate::alerts::{AlertConfig, AlertEngine, AlertKind};
 use crate::autostart;
 use crate::config::{AppConfig, ConfigAdapter};
 use crate::draw::{FlyoutView, style_uses_history_visual};
@@ -38,11 +39,17 @@ use crate::flyout::FlyoutWindow;
 use crate::format::{StackStr, UnitMode, format_arrow_speed};
 use crate::history::{HistorySignature, ResourceHistory};
 use crate::layout::LayoutMetrics;
+use crate::license;
 use crate::menu::{MenuAction, TooltipWindow, show_context_menu};
+use crate::notifyicon::NotifyIcon;
 use crate::power::{PowerWatcher, SAMPLE_TIMER_ID, parse_display_off_setting};
+use crate::probe::{LatencyProbe, ProbeTarget};
+use crate::quota::{self, UsageLedger};
 use crate::rate::{AdapterRate, InterfaceSample, RateTracker};
 use crate::render::{Renderer, TaskbarTheme, present_dib, read_taskbar_theme};
-use crate::resources::{CpuTracker, DiskTracker, DisplayMode, ResourceSnapshot, SessionStats};
+use crate::resources::{
+    CpuTracker, DiskTracker, DisplayMode, LatencyView, ResourceSnapshot, SessionStats, UsageView,
+};
 use crate::sampler::{AdapterSampler, AdapterSelection, WM_APP_NET_CHANGE};
 use crate::sys_sampler::SystemSampler;
 use crate::taskbar::{
@@ -154,6 +161,12 @@ impl MeterCore {
         self.tracker.adapter_rates()
     }
 
+    /// Per-adapter byte deltas `(luid, in, out)` from the last `tick` —
+    /// consumed by the v2.3 quota ledger.
+    pub fn adapter_deltas(&self) -> &[(u64, u64, u64)] {
+        self.tracker.adapter_deltas()
+    }
+
     pub fn reset_baselines(&mut self) {
         self.tracker.reset_baselines();
         self.cpu_tracker.reset();
@@ -204,6 +217,8 @@ impl MeterCore {
         let prev_mem_i = self.snapshot.memory.used_pct.round() as i32;
         let prev_dsk_i = self.snapshot.disk.activity_pct.round() as i32;
 
+        let link_up = sampler.selected_adapters().iter().any(|a| a.oper_status_up);
+
         self.snapshot = ResourceSnapshot {
             cpu_pct: cpu.total_pct,
             cpu_user_pct: cpu.user_pct,
@@ -214,6 +229,7 @@ impl MeterCore {
             net_down_bps: net.down_bps,
             net_total_in_bytes: net.total_in_bytes,
             net_total_out_bytes: net.total_out_bytes,
+            net_link_up: link_up,
         };
 
         if self.animate {
@@ -410,6 +426,18 @@ struct WindowState<S: AdapterSampler, Y: SystemSampler> {
     stats: StatsTracker,
     tooltip: Option<TooltipWindow>,
     flyout: Option<FlyoutWindow>,
+    /// v2.3 Pro features (all gated by `license::current_tier()`).
+    quota: UsageLedger,
+    quota_path: Option<PathBuf>,
+    quota_save_countdown: u32,
+    alert_engine: AlertEngine,
+    probe: Option<LatencyProbe>,
+    probe_cfg_key: Option<(ProbeTarget, u32)>,
+    usage_view: UsageView,
+    usage_view_at: Instant,
+    latency_view: LatencyView,
+    latency_view_at: Instant,
+    notify: Option<NotifyIcon>,
     cfg: AppConfig,
     config_path: Option<PathBuf>,
     theme: TaskbarTheme,
@@ -429,11 +457,32 @@ impl<S: AdapterSampler, Y: SystemSampler> WindowState<S, Y> {
             self.cfg.style,
             self.cfg.display_mode,
             self.cfg.units,
-            self.cfg.style_options(),
+            self.effective_options(),
             self.cfg.animate,
             self.core.snapshot(),
             self.core.history(),
         )
+    }
+
+    /// Whether a Pro license is active (cached `OnceLock` read — cheap).
+    fn pro() -> bool {
+        license::current_tier().is_pro()
+    }
+
+    /// Style options with Pro-gated flags applied.
+    fn effective_options(&self) -> StyleOptions {
+        let mut o = self.cfg.style_options();
+        o.show_link = o.show_link && Self::pro();
+        o
+    }
+
+    /// Taskbar monitor index actually used (Free tier is pinned to primary).
+    fn effective_monitor_index(&self) -> usize {
+        if Self::pro() {
+            self.cfg.monitor_index as usize
+        } else {
+            0
+        }
     }
 
     fn redraw_only(&mut self, hwnd: HWND, pos: POINT) -> Result<()> {
@@ -444,7 +493,7 @@ impl<S: AdapterSampler, Y: SystemSampler> WindowState<S, Y> {
             self.cfg.style,
             self.cfg.display_mode,
             self.cfg.units,
-            self.cfg.style_options(),
+            self.effective_options(),
             self.core.snapshot(),
             self.core.history(),
         )?;
@@ -518,7 +567,7 @@ impl<S: AdapterSampler, Y: SystemSampler> WindowState<S, Y> {
                 self.cfg.style,
                 self.cfg.display_mode,
                 self.cfg.units,
-                self.cfg.style_options(),
+                self.effective_options(),
                 self.core.snapshot(),
                 self.core.history(),
             )?;
@@ -541,7 +590,10 @@ impl<S: AdapterSampler, Y: SystemSampler> WindowState<S, Y> {
             session: self.core.session_stats(),
             adapters: self.sampler.selected_adapters(),
             rates: self.core.adapter_rates(),
-            options: self.cfg.style_options(),
+            options: self.effective_options(),
+            usage: (Self::pro() && self.cfg.quota_enabled).then_some(&self.usage_view),
+            latency: (Self::pro() && self.cfg.latency_enabled && self.probe.is_some())
+                .then_some(&self.latency_view),
         };
         if let Some(ref mut flyout) = self.flyout {
             let _ = flyout.refresh_if_visible(
@@ -561,10 +613,16 @@ impl<S: AdapterSampler, Y: SystemSampler> WindowState<S, Y> {
         }
     }
 
-    fn apply_config(&mut self, hwnd: HWND, new_cfg: AppConfig) {
+    fn apply_config(&mut self, hwnd: HWND, mut new_cfg: AppConfig) {
+        // Free tier: clamp Pro styles to the Free fallback before anything
+        // compares or renders `style`.
+        if !Self::pro() {
+            new_cfg.style = new_cfg.style.free_fallback();
+        }
         let adapter_changed = new_cfg.adapter != self.cfg.adapter;
         let units_changed = new_cfg.units != self.cfg.units;
         let refresh_changed = new_cfg.refresh_ms != self.cfg.refresh_ms;
+        let monitor_changed = new_cfg.monitor_index != self.cfg.monitor_index;
         let layout_changed = new_cfg.two_lines != self.cfg.two_lines
             || new_cfg.offset_dip != self.cfg.offset_dip
             || new_cfg.position != self.cfg.position
@@ -572,6 +630,33 @@ impl<S: AdapterSampler, Y: SystemSampler> WindowState<S, Y> {
             || new_cfg.display_mode != self.cfg.display_mode;
 
         self.cfg = new_cfg;
+        if monitor_changed {
+            // Re-target placement at the selected taskbar (0 = primary).
+            // Out-of-range indices fall back to primary inside the placer;
+            // Free tier is always pinned to primary.
+            self.placer
+                .set_monitor_index(self.effective_monitor_index());
+        }
+        self.alert_engine.set_config(AlertConfig {
+            enabled: self.cfg.alert_enabled,
+            down_mbps: self.cfg.alert_down_mbps,
+            up_mbps: self.cfg.alert_up_mbps,
+            link_down_secs: self.cfg.alert_link_down_secs,
+        });
+        // Rebuild the latency probe only when its effective config changed.
+        let probe_key = if self.cfg.latency_enabled {
+            ProbeTarget::parse(&self.cfg.latency_target)
+                .ok()
+                .map(|t| (t, self.cfg.latency_interval_ms))
+        } else {
+            None
+        };
+        if probe_key != self.probe_cfg_key {
+            self.probe =
+                probe_key.map(|(t, ms)| LatencyProbe::new(t, Duration::from_millis(u64::from(ms))));
+            self.probe_cfg_key = probe_key;
+            self.latency_view = LatencyView::default();
+        }
         self.core.set_smoothing(self.cfg.smoothing);
         self.core.set_animate(self.cfg.animate);
         if refresh_changed {
@@ -589,7 +674,7 @@ impl<S: AdapterSampler, Y: SystemSampler> WindowState<S, Y> {
             self.core.reset_baselines();
             self.last_tick = Instant::now();
         }
-        if layout_changed || units_changed {
+        if layout_changed || units_changed || monitor_changed {
             self.last_presented_pos = None;
         }
         let _ = self.sync_and_render(hwnd, true, true);
@@ -602,7 +687,10 @@ impl<S: AdapterSampler, Y: SystemSampler> WindowState<S, Y> {
             session: self.core.session_stats(),
             adapters: self.sampler.selected_adapters(),
             rates: self.core.adapter_rates(),
-            options: self.cfg.style_options(),
+            options: self.effective_options(),
+            usage: (Self::pro() && self.cfg.quota_enabled).then_some(&self.usage_view),
+            latency: (Self::pro() && self.cfg.latency_enabled && self.probe.is_some())
+                .then_some(&self.latency_view),
         };
         if let Some(ref mut flyout) = self.flyout {
             let _ = flyout.toggle(
@@ -619,7 +707,11 @@ impl<S: AdapterSampler, Y: SystemSampler> WindowState<S, Y> {
     fn handle_context_menu(&mut self, hwnd: HWND) {
         let adapters = self.sampler.list_all_adapters().unwrap_or_default();
         let autostart_on = autostart::is_enabled();
-        let Some(action) = show_context_menu(hwnd, &self.cfg, &adapters, autostart_on) else {
+        let taskbar_count = crate::taskbar::taskbar_count();
+        let pro = Self::pro();
+        let Some(action) =
+            show_context_menu(hwnd, &self.cfg, &adapters, autostart_on, taskbar_count, pro)
+        else {
             return;
         };
 
@@ -628,6 +720,10 @@ impl<S: AdapterSampler, Y: SystemSampler> WindowState<S, Y> {
                 self.toggle_flyout(hwnd);
             }
             MenuAction::SetStyle(style) => {
+                if !pro && !style.is_free() {
+                    self.notify_pro_required();
+                    return;
+                }
                 let mut next = self.cfg.clone();
                 next.style = style;
                 self.apply_config(hwnd, next);
@@ -704,6 +800,63 @@ impl<S: AdapterSampler, Y: SystemSampler> WindowState<S, Y> {
                 self.apply_config(hwnd, next);
                 self.save_config();
             }
+            MenuAction::SetMonitorIndex(idx) => {
+                if !pro && idx > 0 {
+                    self.notify_pro_required();
+                    return;
+                }
+                let mut next = self.cfg.clone();
+                next.monitor_index = idx.min(15);
+                self.apply_config(hwnd, next);
+                self.save_config();
+            }
+            MenuAction::ToggleQuota => {
+                if !pro && !self.cfg.quota_enabled {
+                    self.notify_pro_required();
+                    return;
+                }
+                let mut next = self.cfg.clone();
+                next.quota_enabled = !next.quota_enabled;
+                self.apply_config(hwnd, next);
+                self.save_config();
+            }
+            MenuAction::ToggleLinkStatus => {
+                if !pro && !self.cfg.show_link_status {
+                    self.notify_pro_required();
+                    return;
+                }
+                let mut next = self.cfg.clone();
+                next.show_link_status = !next.show_link_status;
+                self.apply_config(hwnd, next);
+                self.save_config();
+            }
+            MenuAction::ToggleAlerts => {
+                if !pro && !self.cfg.alert_enabled {
+                    self.notify_pro_required();
+                    return;
+                }
+                let mut next = self.cfg.clone();
+                next.alert_enabled = !next.alert_enabled;
+                self.apply_config(hwnd, next);
+                self.save_config();
+            }
+            MenuAction::ToggleLatency => {
+                if !pro && !self.cfg.latency_enabled {
+                    self.notify_pro_required();
+                    return;
+                }
+                let mut next = self.cfg.clone();
+                next.latency_enabled = !next.latency_enabled;
+                self.apply_config(hwnd, next);
+                self.save_config();
+            }
+            MenuAction::OpenLicenseDir => {
+                if let Some(dir) = AppConfig::default_path()
+                    .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+                {
+                    let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+                }
+            }
             MenuAction::ToggleAutostart => {
                 let _ = autostart::set_enabled(!autostart_on);
             }
@@ -729,6 +882,7 @@ impl<S: AdapterSampler, Y: SystemSampler> WindowState<S, Y> {
             .core
             .tick(&mut self.sampler, &mut self.sys_sampler, elapsed)
             .unwrap_or(false);
+        self.tick_v23_features(now);
         let frame_key = self.strip_frame_key();
 
         if self.last_strip_key != Some(frame_key) {
@@ -745,7 +899,10 @@ impl<S: AdapterSampler, Y: SystemSampler> WindowState<S, Y> {
             session: self.core.session_stats(),
             adapters: self.sampler.selected_adapters(),
             rates: self.core.adapter_rates(),
-            options: self.cfg.style_options(),
+            options: self.effective_options(),
+            usage: (Self::pro() && self.cfg.quota_enabled).then_some(&self.usage_view),
+            latency: (Self::pro() && self.cfg.latency_enabled && self.probe.is_some())
+                .then_some(&self.latency_view),
         };
         if let Some(ref mut flyout) = self.flyout {
             let _ = flyout.refresh_if_visible(
@@ -754,6 +911,112 @@ impl<S: AdapterSampler, Y: SystemSampler> WindowState<S, Y> {
                 self.cfg.style,
                 self.cfg.units,
                 &flyout_view,
+            );
+        }
+    }
+
+    /// v2.3 Pro feature tick: quota accounting, threshold alerts, latency
+    /// probe sampling, and ~1 Hz view refreshes. No-ops on the Free tier.
+    fn tick_v23_features(&mut self, now: Instant) {
+        if !Self::pro() {
+            return;
+        }
+        let (down_bps, up_bps, link_up) = {
+            let s = self.core.snapshot();
+            (s.net_down_bps, s.net_up_bps, s.net_link_up)
+        };
+
+        if self.cfg.quota_enabled {
+            let unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let period = quota::period_from_unix(unix);
+            self.quota.rollover_check(period);
+            for &(luid, din, dout) in self.core.adapter_deltas() {
+                let idx = self
+                    .sampler
+                    .selected_adapters()
+                    .iter()
+                    .find(|a| a.luid == luid)
+                    .map_or(0, |a| a.index);
+                self.quota.record(idx, din, dout, period);
+            }
+            self.quota_save_countdown += 1;
+            if self.quota_save_countdown >= 60 {
+                self.quota_save_countdown = 0;
+                if let Some(ref p) = self.quota_path {
+                    let _ = self.quota.save(p);
+                }
+            }
+            if now.duration_since(self.usage_view_at) >= Duration::from_secs(1) {
+                self.usage_view_at = now;
+                self.quota.fill_usage_view(&mut self.usage_view);
+            }
+        }
+
+        if let Some(kind) = self.alert_engine.tick(down_bps, up_bps, link_up, now) {
+            self.fire_alert(kind);
+        }
+
+        if self.cfg.latency_enabled && self.probe.is_some() {
+            if let Some(p) = &mut self.probe
+                && p.should_sample(now)
+            {
+                p.sample();
+            }
+            if now.duration_since(self.latency_view_at) >= Duration::from_millis(500) {
+                self.latency_view_at = now;
+                self.fill_latency_view();
+            }
+        }
+    }
+
+    fn fill_latency_view(&mut self) {
+        let Some(p) = &self.probe else {
+            self.latency_view = LatencyView::default();
+            return;
+        };
+        let n = p.history_len().min(crate::resources::LATENCY_HISTORY_LEN);
+        let mut v = LatencyView {
+            rtt_ms: p.latest_ms(),
+            ..Default::default()
+        };
+        for (i, slot) in v.history.iter_mut().enumerate().take(n) {
+            *slot = p.history_ms(i);
+        }
+        v.len = n;
+        self.latency_view = v;
+    }
+
+    fn fire_alert(&mut self, kind: AlertKind) {
+        let Some(ref n) = self.notify else {
+            return;
+        };
+        match kind {
+            AlertKind::SpeedDown => {
+                n.balloon_info(
+                    "NetSpeedBar",
+                    "Download speed exceeded your alert threshold.",
+                );
+            }
+            AlertKind::SpeedUp => {
+                n.balloon_info("NetSpeedBar", "Upload speed exceeded your alert threshold.");
+            }
+            AlertKind::LinkDown => {
+                n.balloon_warning("NetSpeedBar", "Network adapter link is down.");
+            }
+            AlertKind::LinkRestored => {
+                n.balloon_info("NetSpeedBar", "Network link restored.");
+            }
+        }
+    }
+
+    /// Balloon shown when a Free-tier user picks a Pro-gated menu item.
+    fn notify_pro_required(&self) {
+        if let Some(ref n) = self.notify {
+            n.balloon_info(
+                "NetSpeedBar Pro",
+                "This feature requires a Pro license. See the Pro Features menu.",
             );
         }
     }
@@ -960,6 +1223,9 @@ unsafe extern "system" fn wndproc<S: AdapterSampler, Y: SystemSampler>(
                 // SAFETY: `ptr` stays valid until WM_NCDESTROY.
                 let state = unsafe { &mut *ptr };
                 state.power.stop_timer();
+                if let Some(ref p) = state.quota_path {
+                    let _ = state.quota.save(p);
+                }
                 if state.stats.enabled {
                     // SAFETY: Stopping stats timer on window destruction.
                     let _ = unsafe { KillTimer(Some(hwnd), STATS_TIMER_ID) };
@@ -997,8 +1263,16 @@ pub fn create_and_start_live_window<S: AdapterSampler + 'static, Y: SystemSample
     start_wall: Instant,
     stats_cfg: &StatsConfig,
 ) -> Result<HWND> {
+    let mut cfg = cfg;
     // SAFETY: Opting into Per-Monitor DPI Awareness v2 before creating windows.
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+
+    // License tier is resolved once here (and cached); Free tier clamps
+    // Pro styles before the first measure/render.
+    let _ = license::init();
+    if !license::current_tier().is_pro() {
+        cfg.style = cfg.style.free_fallback();
+    }
 
     // SAFETY: Getting current module handle for window class registration.
     let module = unsafe { GetModuleHandleW(None) }
@@ -1054,6 +1328,9 @@ pub fn create_and_start_live_window<S: AdapterSampler + 'static, Y: SystemSample
     }
     .map_err(|e| AppError::Win32("CreateWindowExW", e.code().0 as u32))?;
 
+    // Select the configured taskbar (0 = primary) before the placer enumerates
+    // taskbar roots on its first query.
+    crate::taskbar::set_monitor_index(cfg.monitor_index as usize);
     let mut placer = Box::new(LayeredTaskbarPlacer::new(hwnd));
     let initial = placer.query_state(200, cfg.two_lines, cfg.offset_dip, cfg.position);
     let (widget_width, widget_height) =
@@ -1069,6 +1346,28 @@ pub fn create_and_start_live_window<S: AdapterSampler + 'static, Y: SystemSample
     let stats = StatsTracker::new(start_wall, stats_cfg);
     let tooltip = TooltipWindow::new(hwnd);
     let flyout = FlyoutWindow::new(hwnd).ok();
+    let notify = NotifyIcon::new(hwnd);
+
+    // v2.3 Pro feature state.
+    let quota_path = AppConfig::default_path().map(|p| p.with_file_name("usage.dat"));
+    let quota = match &quota_path {
+        Some(p) => UsageLedger::load_or_new(p),
+        None => UsageLedger::new(),
+    };
+    let (probe, probe_cfg_key) = if cfg.latency_enabled {
+        match ProbeTarget::parse(&cfg.latency_target) {
+            Ok(t) => (
+                Some(LatencyProbe::new(
+                    t,
+                    Duration::from_millis(u64::from(cfg.latency_interval_ms)),
+                )),
+                Some((t, cfg.latency_interval_ms)),
+            ),
+            Err(_) => (None, None),
+        }
+    } else {
+        (None, None)
+    };
 
     let mut state = Box::new(WindowState {
         renderer,
@@ -1080,6 +1379,22 @@ pub fn create_and_start_live_window<S: AdapterSampler + 'static, Y: SystemSample
         stats,
         tooltip,
         flyout,
+        quota,
+        quota_path,
+        quota_save_countdown: 0,
+        alert_engine: AlertEngine::new(AlertConfig {
+            enabled: cfg.alert_enabled,
+            down_mbps: cfg.alert_down_mbps,
+            up_mbps: cfg.alert_up_mbps,
+            link_down_secs: cfg.alert_link_down_secs,
+        }),
+        probe,
+        probe_cfg_key,
+        usage_view: UsageView::default(),
+        usage_view_at: Instant::now(),
+        latency_view: LatencyView::default(),
+        latency_view_at: Instant::now(),
+        notify,
         cfg,
         config_path,
         theme,

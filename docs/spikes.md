@@ -60,3 +60,29 @@ Measured with `netspeedbar.exe --measure-memory --backend <d2d|gdi>` (`GetProces
 
 - **Chosen default renderer**: **`GdiRenderer` (`gdi`)** (with `D2dRenderer` retained behind the `Renderer` trait for comparison via `--backend d2d`).
 - **Rationale**: `GdiRenderer` achieves identical visual legibility across light/dark themes, 100%–200% DPI, and 32/48 DIP taskbars while using **~8× less private memory (`2.04 MB` vs `16.89 MB`)**.
+
+## 6. v2.3 Phase 0 Spikes (2025 — licensing & latency)
+
+### Spike CNG: ECDSA P-256 license verification (`src/bin/spike_cng.rs`)
+
+- `BCryptOpenAlgorithmProvider("ECDSA_P256")` → `BCryptGenerateKeyPair(256)` →
+  `BCryptFinalizeKeyPair` → `BCryptExportKey("ECCPUBLICBLOB")` (72 bytes) →
+  `BCryptImportKeyPair` (public-only, as a shipped binary would) →
+  `BCryptSignHash`/`BCryptVerifySignature` (ECDSA uses NULL padding info,
+  `BCRYPT_FLAGS(0)`).
+- **Result**: PASS. `VERIFY OK`, signature 64 bytes (P1363 r||s), tampered
+  digest rejected with `NTSTATUS 0xC000A000`.
+- **Decision**: license verification via Windows CNG, zero new crates.
+  All BCrypt entry points return `NTSTATUS` (check `.is_ok()`/`.ok()`), not
+  `Result`. `windows` crate feature `Win32_Security_Cryptography` added.
+- SHA-256 for the signed payload can use the same CNG hash API
+  (`BCryptCreateHash`/`BCryptHashData`/`BCryptFinishHash`, "SHA256").
+
+### Spike LAT: non-blocking TCP connect latency (`src/bin/spike_latency.rs`)
+
+- `socket` → `ioctlsocket(FIONBIO)` → `connect` (expect `WSAEWOULDBLOCK`) →
+  `select` on writability with `TIMEVAL` cap → `getsockopt(SO_ERROR)`.
+- **Result**: PASS. 5 probes to `1.1.1.1:443`: 27.8 / 28.3 / 24.6 / 35.2 /
+  36.6 ms with 500 ms hard cap. No blocking, safe on UI thread.
+- **Decision**: latency probe ships in v2.3. Sample once per refresh
+  interval, cap 250–500 ms, store last N samples in fixed ring buffer.

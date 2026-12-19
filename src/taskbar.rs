@@ -16,17 +16,18 @@ use windows::Win32::UI::Shell::{
     QUNS_RUNNING_D3D_FULL_SCREEN, SHAppBarMessage, SHQueryUserNotificationState,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CHILDID_SELF, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, FindWindowExW, FindWindowW,
+    CHILDID_SELF, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EnumWindows, FindWindowExW,
     GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST,
     IsWindowVisible, OBJID_WINDOW, PostMessageW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindow, WINEVENT_OUTOFCONTEXT,
     WINEVENT_SKIPOWNPROCESS, WM_APP,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{BOOL, PCWSTR, w};
 
 use crate::layout::{
-    LayoutMetrics, PlacementInputV2, PlacementResult, RectPx, TaskbarAnchor,
-    compute_layout_metrics, compute_taskbar_placement_v2,
+    LayoutMetrics, PlacementInputV2, PlacementResult, RectPx, TaskbarAnchor, TaskbarOrderKey,
+    compare_taskbar_order, compute_layout_metrics, compute_taskbar_placement_v2,
+    resolve_monitor_index,
 };
 
 /// Coalesced internal message sent when `WinEvent` hooks detect a taskbar move/resize or foreground change.
@@ -37,6 +38,124 @@ thread_local! {
     static HOOK_SHELL_TRAY: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     static HOOK_TRAY_NOTIFY: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     static HOOK_PENDING: Cell<bool> = const { Cell::new(false) };
+    /// User-selected taskbar index (`0` = primary `Shell_TrayWnd`, `1..` =
+    /// `Shell_SecondaryTrayWnd` in monitor order). Set once from config before
+    /// the widget window is created, then updated via `set_monitor_index`.
+    static MONITOR_INDEX: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Sets the taskbar/monitor index used for placement. `0` selects the primary
+/// taskbar (current single-monitor behavior); `1..` select secondary taskbars
+/// in the deterministic order defined by [`crate::layout::compare_taskbar_order`]
+/// (primary first, then secondaries left-to-right/top-to-bottom by monitor).
+/// Out-of-range values fall back to the primary taskbar at resolve time.
+/// Call before `create_and_start_live_window`, or via
+/// [`TaskbarPlacer::set_monitor_index`] after startup.
+pub fn set_monitor_index(index: usize) {
+    MONITOR_INDEX.set(index);
+}
+
+/// Returns the currently configured taskbar index (see [`set_monitor_index`]).
+#[allow(dead_code)]
+pub fn monitor_index() -> usize {
+    MONITOR_INDEX.get()
+}
+
+/// Number of taskbar root windows currently known to the shell
+/// (`Shell_TrayWnd` + all `Shell_SecondaryTrayWnd`). For menu population.
+/// Returns `0` while Explorer is restarting.
+#[allow(dead_code)]
+pub fn taskbar_count() -> usize {
+    enumerate_taskbars().len()
+}
+
+/// A discovered taskbar root window plus its deterministic ordering key.
+struct TaskbarTarget {
+    hwnd: HWND,
+    order: TaskbarOrderKey,
+}
+
+/// Classifies a top-level window as a taskbar root. Returns `Some(is_primary)`
+/// for `Shell_TrayWnd` / `Shell_SecondaryTrayWnd`, `None` otherwise.
+fn taskbar_class_kind(hwnd: HWND) -> Option<bool> {
+    let mut buf = [0u16; 64];
+    // SAFETY: Reading the window class name into a stack buffer on the UI thread.
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        return None;
+    }
+    let slice = &buf[..len as usize];
+    if utf16_eq_ascii(slice, b"Shell_TrayWnd") {
+        Some(true)
+    } else if utf16_eq_ascii(slice, b"Shell_SecondaryTrayWnd") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Builds the ordering key for a taskbar root: `is_primary` plus the monitor
+/// bounds of the monitor the taskbar lives on (`MONITORINFO.rcMonitor`).
+fn taskbar_order_key(hwnd: HWND, is_primary: bool) -> TaskbarOrderKey {
+    let mut key = TaskbarOrderKey {
+        is_primary,
+        monitor: RectPx {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+    };
+    // SAFETY: `hwnd` is a valid top-level window returned by EnumWindows.
+    let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: Valid monitor handle and properly sized MONITORINFO struct.
+    if unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool() {
+        key.monitor = to_rect_px(mi.rcMonitor);
+    }
+    key
+}
+
+unsafe extern "system" fn enum_taskbar_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let Some(is_primary) = taskbar_class_kind(hwnd) else {
+        // Returning TRUE keeps EnumWindows iterating; `lparam` is only
+        // dereferenced for recognized taskbar classes below.
+        return BOOL(1);
+    };
+    // SAFETY: `lparam` carries a `*mut Vec<TaskbarTarget>` that stays valid for
+    // the whole synchronous EnumWindows call on this thread.
+    let list = unsafe { &mut *(lparam.0 as *mut Vec<TaskbarTarget>) };
+    list.push(TaskbarTarget {
+        hwnd,
+        order: taskbar_order_key(hwnd, is_primary),
+    });
+    BOOL(1)
+}
+
+/// Enumerates every taskbar root window (`Shell_TrayWnd` plus all
+/// `Shell_SecondaryTrayWnd` top-level windows) and returns them sorted by
+/// [`compare_taskbar_order`]: index `0` is always the primary taskbar.
+/// Allocation happens only on the event-driven placement path, never per tick.
+fn enumerate_taskbars() -> Vec<TaskbarTarget> {
+    let mut list: Vec<TaskbarTarget> = Vec::with_capacity(4);
+    let lparam = LPARAM(std::ptr::from_mut::<Vec<TaskbarTarget>>(&mut list) as isize);
+    // SAFETY: `enum_taskbar_proc` receives `lparam` as the `*mut Vec<TaskbarTarget>`
+    // created above; the Vec outlives the synchronous EnumWindows call.
+    let _ = unsafe { EnumWindows(Some(enum_taskbar_proc), lparam) };
+    list.sort_by(|a, b| compare_taskbar_order(&a.order, &b.order));
+    list
+}
+
+/// Resolves the currently selected taskbar root HWND for `MONITOR_INDEX`,
+/// clamped to the primary taskbar when the index is out of range or no
+/// taskbars exist yet.
+fn selected_taskbar_hwnd() -> HWND {
+    let list = enumerate_taskbars();
+    let idx = resolve_monitor_index(MONITOR_INDEX.get(), list.len());
+    list.get(idx).map_or(HWND(std::ptr::null_mut()), |t| t.hwnd)
 }
 
 struct WinEventGuard(HWINEVENTHOOK);
@@ -74,6 +193,11 @@ pub trait TaskbarPlacer {
         widget_height: i32,
         force_zorder: bool,
     );
+    /// Re-targets placement at taskbar `index` (`0` = primary). Re-enumerates
+    /// taskbar roots immediately; out-of-range indices fall back to primary.
+    /// The next `query_state`/`apply_placement` pair re-places the widget —
+    /// no polling is introduced.
+    fn set_monitor_index(&mut self, index: usize);
 }
 
 fn to_rect_px(r: RECT) -> RectPx {
@@ -315,9 +439,9 @@ impl LayeredTaskbarPlacer {
         // Drop previous taskbar-scoped location hook before installing a new one.
         self.loc_hook = None;
 
-        // SAFETY: Finding primary Windows taskbar window.
-        let shell_tray = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }
-            .unwrap_or(HWND(std::ptr::null_mut()));
+        // Re-enumerate all taskbar roots and select by configured index.
+        // SAFETY: Enumerating top-level windows on the UI thread.
+        let shell_tray = selected_taskbar_hwnd();
         let tray_notify = if shell_tray.0.is_null() {
             HWND(std::ptr::null_mut())
         } else {
@@ -356,10 +480,11 @@ impl LayeredTaskbarPlacer {
     }
 
     fn refresh_handles_if_needed(&mut self) {
-        // SAFETY: Checking if cached Shell_TrayWnd is still valid/found.
-        let current = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }
-            .unwrap_or(HWND(std::ptr::null_mut()));
-        if current != self.shell_tray {
+        // Re-enumerate all taskbar roots (primary + secondaries) and re-select
+        // by configured index. This runs on the event-driven path only
+        // (TaskbarCreated, WinEvent, WM_DISPLAYCHANGE), never per tick.
+        let selected = selected_taskbar_hwnd();
+        if selected != self.shell_tray {
             self.rebind_taskbar_hooks();
         }
     }
@@ -381,6 +506,12 @@ impl TaskbarPlacer for LayeredTaskbarPlacer {
         self.last_pos = None;
         self.last_visible = None;
         self.rebind_taskbar_hooks();
+    }
+
+    fn set_monitor_index(&mut self, index: usize) {
+        MONITOR_INDEX.set(index);
+        self.last_pos = None;
+        self.refresh_handles_if_needed();
     }
 
     fn query_state(

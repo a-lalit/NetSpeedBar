@@ -65,6 +65,9 @@ pub struct RateTracker {
     next: Vec<(u64, u64, u64)>,
     adapter_totals: Vec<AdapterTotal>,
     adapter_rates: Vec<AdapterRate>,
+    /// Byte deltas (luid, in, out) from the most recent `update*` call.
+    /// Empty on the baseline/invalid-elapsed tick. Used by the v2.3 quota ledger.
+    adapter_deltas: Vec<(u64, u64, u64)>,
     initialized: bool,
     smoothing_alpha: f64,
     max_elapsed_secs: f64,
@@ -93,6 +96,7 @@ impl RateTracker {
             next: Vec::with_capacity(16),
             adapter_totals: Vec::with_capacity(16),
             adapter_rates: Vec::with_capacity(16),
+            adapter_deltas: Vec::with_capacity(16),
             initialized: false,
             smoothing_alpha: smoothing_alpha.clamp(0.0, 0.95),
             max_elapsed_secs: DEFAULT_MAX_ELAPSED_SECS,
@@ -124,6 +128,12 @@ impl RateTracker {
         &self.adapter_rates
     }
 
+    /// Per-adapter byte deltas from the last `update*` call: `(luid, in_bytes, out_bytes)`.
+    /// Empty when the tick was a baseline reset or had invalid elapsed time.
+    pub fn adapter_deltas(&self) -> &[(u64, u64, u64)] {
+        &self.adapter_deltas
+    }
+
     pub fn set_smoothing(&mut self, alpha: f64) {
         self.smoothing_alpha = if alpha.is_finite() {
             alpha.clamp(0.0, 0.90)
@@ -151,6 +161,7 @@ impl RateTracker {
         for s in samples {
             self.next.push((s.luid, s.in_octets, s.out_octets));
         }
+        self.adapter_deltas.clear();
 
         let valid_elapsed =
             elapsed_secs.is_finite() && elapsed_secs > 0.0 && elapsed_secs <= self.max_elapsed_secs;
@@ -187,6 +198,7 @@ impl RateTracker {
             }
             delta_in = delta_in.saturating_add(din);
             delta_out = delta_out.saturating_add(dout);
+            self.adapter_deltas.push((s.luid, din, dout));
 
             let total_idx =
                 if let Some(idx) = self.adapter_totals.iter().position(|t| t.luid == s.luid) {
@@ -479,6 +491,48 @@ mod tests {
         );
         assert!((snap2.down_bps - 2000.0).abs() < 1e-6);
         assert!((snap2.up_bps - 1000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn adapter_deltas_exposed_per_tick() {
+        let mut tracker = RateTracker::new(0.0);
+        let _ = tracker.update_secs(
+            &[
+                InterfaceSample {
+                    luid: 1,
+                    in_octets: 1_000,
+                    out_octets: 100,
+                },
+                InterfaceSample {
+                    luid: 2,
+                    in_octets: 5_000,
+                    out_octets: 500,
+                },
+            ],
+            1.0,
+        );
+        // Baseline tick: no deltas yet.
+        assert_eq!(tracker.adapter_deltas(), []);
+
+        let _ = tracker.update_secs(
+            &[
+                InterfaceSample {
+                    luid: 1,
+                    in_octets: 3_000,
+                    out_octets: 900,
+                },
+                InterfaceSample {
+                    luid: 2,
+                    in_octets: 9_000,
+                    out_octets: 1_500,
+                },
+            ],
+            1.0,
+        );
+        let deltas = tracker.adapter_deltas();
+        assert_eq!(deltas.len(), 2);
+        assert!(deltas.contains(&(1, 2_000, 800)));
+        assert!(deltas.contains(&(2, 4_000, 1_000)));
     }
 
     #[test]

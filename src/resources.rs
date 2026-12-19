@@ -283,6 +283,9 @@ pub struct ResourceSnapshot {
     pub net_down_bps: f64,
     pub net_total_in_bytes: u64,
     pub net_total_out_bytes: u64,
+    /// v2.3: `true` when at least one selected adapter reports link-up.
+    /// Drives the optional link-status dot (Pro feature).
+    pub net_link_up: bool,
 }
 
 /// Formats an integer percentage like `"42%"` into a stack buffer with zero heap allocations.
@@ -381,6 +384,63 @@ fn push_one_decimal<const N: usize>(out: &mut StackStr<N>, val: f64) {
     }
     out.push_byte(b'.');
     out.push_byte(b'0' + frac as u8);
+}
+
+/// Maximum number of per-adapter rows carried to the flyout usage section.
+/// Fixed capacity — the flyout never allocates for this data.
+pub const MAX_USAGE_ROWS: usize = 8;
+
+/// Latency sparkline length (matches `probe::LATENCY_HISTORY_LEN`).
+pub const LATENCY_HISTORY_LEN: usize = 60;
+
+/// One adapter's usage counters for the flyout (v2.3 data quota, Pro).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UsageRow {
+    /// Interface index (`MIB_IF_ROW2::InterfaceIndex`).
+    pub if_index: u32,
+    /// Bytes received today.
+    pub today: u64,
+    /// Bytes received this ISO week.
+    pub week: u64,
+    /// Bytes received this month.
+    pub month: u64,
+}
+
+/// Fixed-capacity, allocation-free usage totals for flyout rendering.
+/// Refreshed at ~1 Hz by the UI layer; never built inside the tick path.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UsageView {
+    /// Sum of `today` across all tracked adapters.
+    pub total_today: u64,
+    /// Sum of `week` across all tracked adapters.
+    pub total_week: u64,
+    /// Sum of `month` across all tracked adapters.
+    pub total_month: u64,
+    /// Per-adapter rows (up to [`MAX_USAGE_ROWS`], sorted by `if_index`).
+    pub rows: [UsageRow; MAX_USAGE_ROWS],
+    /// Number of valid entries in `rows`.
+    pub row_count: usize,
+}
+
+/// Fixed-capacity latency probe view for the flyout (v2.3, Pro).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LatencyView {
+    /// Latest RTT in milliseconds; `0.0` = no successful sample yet.
+    pub rtt_ms: f32,
+    /// RTT samples in ms, oldest→newest; only first `len` entries are valid.
+    pub history: [f32; LATENCY_HISTORY_LEN],
+    /// Number of valid entries in `history`.
+    pub len: usize,
+}
+
+impl Default for LatencyView {
+    fn default() -> Self {
+        Self {
+            rtt_ms: 0.0,
+            history: [0.0; LATENCY_HISTORY_LEN],
+            len: 0,
+        }
+    }
 }
 
 #[cfg(test)]

@@ -117,6 +117,19 @@ impl StyleTheme {
         Self::Classic,
     ];
 
+    /// Whether this style is available on the Free tier.
+    pub const fn is_free(self) -> bool {
+        matches!(
+            self,
+            Self::Neon | Self::Spark | Self::Wave | Self::Tile | Self::Classic
+        )
+    }
+
+    /// Returns `self` when free, otherwise the Free-tier default (`Neon`).
+    pub const fn free_fallback(self) -> Self {
+        if self.is_free() { self } else { Self::Neon }
+    }
+
     pub const fn as_key(self) -> &'static str {
         match self {
             Self::Neon => "neon",
@@ -537,6 +550,9 @@ pub struct StyleOptions {
     pub show_cpu: bool,
     pub show_ram: bool,
     pub show_disk: bool,
+    /// v2.3: draw the adapter link-status dot on the strip (Pro feature,
+    /// gated upstream — this flag is only set when licensed + configured).
+    pub show_link: bool,
 }
 
 impl Default for StyleOptions {
@@ -547,6 +563,7 @@ impl Default for StyleOptions {
             show_cpu: true,
             show_ram: true,
             show_disk: true,
+            show_link: false,
         }
     }
 }

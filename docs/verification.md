@@ -1,5 +1,52 @@
 # NetSpeedBar Verification Log
 
+## 0.4. v2.3.0 — Pro Tier, Quota, Latency, Alerts & Multi-Monitor
+
+Implemented on `aarch64-pc-windows-msvc`, `rustc 1.100.1` (three specialist agents + parent integration; Phase-0 spikes parent-run).
+
+### Feature summary
+- **Offline Pro licensing** — `license.rs`: `license.key` JSON `{email,tier,issued,sig}` verified as ECDSA P-256/SHA-256 via Windows CNG (`BCrypt*`), zero new crates. Production pubkey embedded; private key kept outside the repo (`license_keygen` bin signs keys). Any failure → Free tier.
+- **Freemium gating** — Free: speedometer, all anchors, Neon/Spark/Wave/Tile/Classic, Compact Pill/Card-free modes. Pro: 10 deeper styles, Resource Monitor/Card modes, `monitor_index`, quota, link dot, alerts, latency. "Pro" badges in menus; gated toggles notify instead of enabling.
+- **Data quota (Pro)** — `quota.rs` `UsageLedger`: per-if_index today/ISO-week/month counters from `RateTracker::adapter_deltas`, atomic `usage.dat` save every 60 ticks, `period_from_unix` pure calendar math, `fill_usage_view` zero-alloc UI path.
+- **Latency probe (Pro)** — `probe.rs` `LatencyProbe`: non-blocking `connect`+`select` (spike-verified ~25–37 ms RTT, hard 300 ms timeout), `should_sample` cadence gate, `RingHistory<60>` ms history.
+- **Threshold alerts (Pro)** — `alerts.rs` pure `AlertEngine` (speed up/down + link-down-duration, cooldowns) + `notifyicon.rs` balloon delivery via a dedicated `Shell_NotifyIcon` icon.
+- **Link status dot (Pro)** — painted once in `render_taskbar_strip` wrapper covering all 15 styles; gated by `StyleOptions.show_link` (already inside `StripFrameKey`).
+- **Multi-monitor (Pro)** — `taskbar.rs` `Shell_SecondaryTrayWnd` enumeration, `MONITOR_INDEX` cell, `TaskbarPlacer::set_monitor_index`; `layout.rs` `TaskbarOrderKey`/`compare_taskbar_order`/`resolve_monitor_index`; Monitor submenu + `monitor_index` config.
+- **Flyout Pro band** — `draw.rs` `draw_flyout_pro_band`: Data Usage totals + per-adapter rows, Latency ping + sparkline; `flyout.rs` height grows 76/56 dip only when Pro data present; `FlyoutFrameKey` extended.
+
+### Phase-0 spikes (docs/spikes.md)
+- `spike_cng`: ECDSA P-256 keygen→export→import→sign→verify OK; tampered digest rejected `0xC000A000`.
+- `spike_latency`: non-blocking connect+select to `1.1.1.1:443` → ~25–37 ms RTT, hard cap, no UI stall.
+
+### Gates
+
+| Gate | Target | Measured Result | Status |
+| --- | --- | --- | --- |
+| `cargo fmt --check` | 0 diffs | clean | Pass |
+| `cargo clippy --all-targets -- -D warnings` | 0 warnings | `0` warnings | Pass |
+| `cargo test` | All green | `162 passed; 0 failed` (`57` lib + `97` bin + `7` regression + `1` zero_alloc) | Pass |
+| Zero-alloc gate | 0 allocs/tick | `tests/zero_alloc.rs` green | Pass |
+| `cargo build --release` | ARM64 exe | `builds/NetSpeedBar-2.3.0.exe` (480,256 bytes) | Pass |
+| Render benchmark (`--bench-render --count 60`, GDI, 96 DPI, 48 DIP, `resource_monitor`, two-line) | record | `strip_avg_us=330.5`, `flyout_avg_us=4837.3` across `15` styles | Recorded |
+
+Raw benchmark tail:
+
+```text
+bench_render style=neon backend=gdi iterations=60 mode=resource_monitor dpi=96 taskbar_dip=48 two_line=true strip_us=347.5 flyout_us=5079.3
+bench_render style=classic backend=gdi iterations=60 mode=resource_monitor dpi=96 taskbar_dip=48 two_line=true strip_us=96.3 flyout_us=4824.4
+bench_render_done backend=gdi styles=15 iterations=60 strip_avg_us=330.5 flyout_avg_us=4837.3
+```
+
+### NEEDS HUMAN CHECK
+- [ ] Free tier: premium styles/modes show "Pro" badges and fall back to Neon; gated toggles show the Pro-required notice.
+- [ ] Pro tier: drop a signed `license.key` next to the exe or in `%APPDATA%\NetSpeedBar\` → all features unlock (dev license already verified end-to-end on this machine).
+- [ ] Quota flyout section totals/rows; `usage.dat` persists across restart; day/week/month rollover at local midnight / ISO Monday / month start.
+- [ ] Latency ping + sparkline; probe never stalls UI (300 ms hard cap); invalid `latency_target` disables cleanly.
+- [ ] Alert balloons fire on threshold breach with cooldown; link-down alert after configured seconds.
+- [ ] Link dot position/contrast per style (esp. Tile pills, Compact Card ring, Classic transparent strip) at 100/150/200% DPI.
+- [ ] `monitor_index = 1` on a real second monitor (`Shell_SecondaryTrayWnd`); Monitor submenu lists available bars.
+- [ ] Flyout grows/shrinks correctly when Pro sections toggle while open.
+
 ## 0.3. v2.2.0 — Taskbar Anchors, Style Overhaul & Compact Card
 
 Implemented on `aarch64-pc-windows-msvc`, `rustc 1.100.1` (developed via two parallel specialist agents + parent integration).

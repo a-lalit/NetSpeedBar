@@ -156,6 +156,7 @@ fn zero_heap_allocations_across_all_styles_steady_state() {
             net_down_bps: down,
             net_total_in_bytes: 420_000_000,
             net_total_out_bytes: 54_000_000,
+            net_link_up: true,
         };
 
         let (w, h) = taskbar_widget_size(metrics, style, DisplayMode::ResourceMonitor);
@@ -196,6 +197,7 @@ fn zero_heap_allocations_across_all_styles_steady_state() {
         net_down_bps: 1_250_000.0,
         net_total_in_bytes: 420_000_000,
         net_total_out_bytes: 54_000_000,
+        net_link_up: true,
     };
 
     let session = SessionStats {
@@ -215,6 +217,8 @@ fn zero_heap_allocations_across_all_styles_steady_state() {
         adapters: &[],
         rates: &[],
         options,
+        usage: None,
+        latency: None,
     };
 
     let t_fly = Instant::now();

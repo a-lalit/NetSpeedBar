@@ -8,8 +8,8 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateMenu, CreatePopupMenu, CreateWindowExW, DestroyMenu, DestroyWindow,
-    GetCursorPos, HMENU, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PostMessageW,
-    SendMessageW, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    GetCursorPos, HMENU, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    PostMessageW, SendMessageW, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     TrackPopupMenuEx, WINDOW_STYLE, WM_NULL, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, PWSTR, w};
@@ -57,6 +57,14 @@ const CMD_ADAPTER_BASE: u32 = 2001;
 
 const CMD_ANCHOR_BASE: u32 = 1500;
 
+// v2.3 command IDs.
+const CMD_MONITOR_BASE: u32 = 2100;
+const CMD_QUOTA_TOGGLE: u32 = 1700;
+const CMD_LINK_TOGGLE: u32 = 1701;
+const CMD_ALERT_TOGGLE: u32 = 1702;
+const CMD_LATENCY_TOGGLE: u32 = 1703;
+const CMD_OPEN_LICENSE_DIR: u32 = 1800;
+
 pub enum MenuAction {
     ToggleFlyout,
     SetStyle(StyleTheme),
@@ -74,6 +82,12 @@ pub enum MenuAction {
     ToggleShowCpu,
     ToggleShowRam,
     ToggleShowDisk,
+    SetMonitorIndex(u32),
+    ToggleQuota,
+    ToggleLinkStatus,
+    ToggleAlerts,
+    ToggleLatency,
+    OpenLicenseDir,
     Exit,
 }
 
@@ -99,6 +113,8 @@ pub fn show_context_menu(
     cfg: &AppConfig,
     adapters: &[AdapterInfo],
     autostart_on: bool,
+    taskbar_count: usize,
+    pro: bool,
 ) -> Option<MenuAction> {
     // SAFETY: Creating main popup menu; owned by MenuGuard unless destroyed.
     let Ok(menu_handle) = (unsafe { CreatePopupMenu() }) else {
@@ -117,7 +133,13 @@ pub fn show_context_menu(
         } else {
             MF_UNCHECKED
         };
-        let wide = to_wide_z(theme.display_name());
+        // Pro styles are badged when the license is Free.
+        let label = if !pro && !theme.is_free() {
+            format!("{} — Pro", theme.display_name())
+        } else {
+            String::from(theme.display_name())
+        };
+        let wide = to_wide_z(&label);
         // SAFETY: Appending style option with valid null-terminated UTF-16 label.
         let _ = unsafe {
             AppendMenuW(
@@ -350,6 +372,78 @@ pub fn show_context_menu(
         let _ = unsafe { AppendMenuW(metrics_menu.0, MF_STRING | flag, cmd_id as usize, label) };
     }
 
+    // SAFETY: Creating Monitor (taskbar) submenu — v2.3 multi-monitor (Pro for index > 0).
+    let Ok(monitor_handle) = (unsafe { CreateMenu() }) else {
+        return None;
+    };
+    let monitor_menu = MenuGuard(monitor_handle);
+    let monitor_count = taskbar_count.clamp(1, 16);
+    for idx in 0..monitor_count {
+        let flag = if idx == cfg.monitor_index as usize {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        };
+        let mut label = if idx == 0 {
+            String::from("Primary (Auto)")
+        } else {
+            format!("Monitor {idx}")
+        };
+        if !pro && idx > 0 {
+            label.push_str(" — Pro");
+        }
+        let wide = to_wide_z(&label);
+        // SAFETY: Appending monitor option with valid null-terminated UTF-16 label.
+        let _ = unsafe {
+            AppendMenuW(
+                monitor_menu.0,
+                MF_STRING | flag,
+                (CMD_MONITOR_BASE + idx as u32) as usize,
+                PCWSTR(wide.as_ptr()),
+            )
+        };
+    }
+
+    // SAFETY: Creating Pro Features submenu (v2.3 gated toggles + license info).
+    let Ok(pro_handle) = (unsafe { CreateMenu() }) else {
+        return None;
+    };
+    let pro_menu = MenuGuard(pro_handle);
+    for (cmd_id, label, checked) in [
+        (CMD_QUOTA_TOGGLE, w!("Data usage quota"), cfg.quota_enabled),
+        (
+            CMD_LINK_TOGGLE,
+            w!("Adapter link status"),
+            cfg.show_link_status,
+        ),
+        (
+            CMD_ALERT_TOGGLE,
+            w!("Speed & link alerts"),
+            cfg.alert_enabled,
+        ),
+        (CMD_LATENCY_TOGGLE, w!("Latency probe"), cfg.latency_enabled),
+    ] {
+        let flag = if checked { MF_CHECKED } else { MF_UNCHECKED };
+        // SAFETY: Appending Pro feature toggle to owned `pro_menu`.
+        let _ = unsafe { AppendMenuW(pro_menu.0, MF_STRING | flag, cmd_id as usize, label) };
+    }
+    // SAFETY: Separator + disabled license status + folder shortcut.
+    unsafe {
+        let _ = AppendMenuW(pro_menu.0, MF_SEPARATOR, 0, PCWSTR::null());
+        let tier_label = if pro {
+            w!("License: Pro")
+        } else {
+            w!("License: Free")
+        };
+        let _ = AppendMenuW(pro_menu.0, MF_STRING | MF_GRAYED, 0, tier_label);
+        let _ = AppendMenuW(
+            pro_menu.0,
+            MF_STRING,
+            CMD_OPEN_LICENSE_DIR as usize,
+            w!("License folder…"),
+        );
+    }
+
     let autostart_flag = if autostart_on {
         MF_CHECKED
     } else {
@@ -438,6 +532,22 @@ pub fn show_context_menu(
         );
         std::mem::forget(metrics_menu);
 
+        let _ = AppendMenuW(
+            main_menu.0,
+            MF_POPUP,
+            monitor_menu.0.0 as usize,
+            w!("Monitor"),
+        );
+        std::mem::forget(monitor_menu);
+
+        let _ = AppendMenuW(
+            main_menu.0,
+            MF_POPUP,
+            pro_menu.0.0 as usize,
+            w!("Pro Features"),
+        );
+        std::mem::forget(pro_menu);
+
         let _ = AppendMenuW(main_menu.0, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(
             main_menu.0,
@@ -516,13 +626,21 @@ pub fn show_context_menu(
         CMD_SHOW_CPU => Some(MenuAction::ToggleShowCpu),
         CMD_SHOW_RAM => Some(MenuAction::ToggleShowRam),
         CMD_SHOW_DISK => Some(MenuAction::ToggleShowDisk),
+        CMD_QUOTA_TOGGLE => Some(MenuAction::ToggleQuota),
+        CMD_LINK_TOGGLE => Some(MenuAction::ToggleLinkStatus),
+        CMD_ALERT_TOGGLE => Some(MenuAction::ToggleAlerts),
+        CMD_LATENCY_TOGGLE => Some(MenuAction::ToggleLatency),
+        CMD_OPEN_LICENSE_DIR => Some(MenuAction::OpenLicenseDir),
         CMD_RESET_SESSION => Some(MenuAction::ResetSessionStats),
         CMD_AUTOSTART => Some(MenuAction::ToggleAutostart),
         CMD_RELOAD_CONFIG => Some(MenuAction::ReloadConfig),
         CMD_EXIT => Some(MenuAction::Exit),
         CMD_ADAPTER_AUTO => Some(MenuAction::SetAdapter(ConfigAdapter::Auto)),
         other => {
-            if other >= CMD_ANCHOR_BASE && other < CMD_ANCHOR_BASE + TaskbarAnchor::ALL.len() as u32
+            if (CMD_MONITOR_BASE..CMD_MONITOR_BASE + 16).contains(&other) {
+                Some(MenuAction::SetMonitorIndex(other - CMD_MONITOR_BASE))
+            } else if other >= CMD_ANCHOR_BASE
+                && other < CMD_ANCHOR_BASE + TaskbarAnchor::ALL.len() as u32
             {
                 let idx = (other - CMD_ANCHOR_BASE) as usize;
                 Some(MenuAction::SetAnchor(TaskbarAnchor::ALL[idx]))

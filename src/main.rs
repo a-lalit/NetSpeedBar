@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod alerts;
 mod autostart;
 mod config;
 mod draw;
@@ -9,8 +10,12 @@ mod flyout;
 mod format;
 mod history;
 mod layout;
+mod license;
 mod menu;
+mod notifyicon;
 mod power;
+mod probe;
+mod quota;
 mod rate;
 mod render;
 mod resources;
@@ -289,6 +294,7 @@ fn demo_snapshot_and_history() -> (ResourceSnapshot, ResourceHistory) {
         net_down_bps: 12_400_000.0,
         net_total_in_bytes: 1_850_000_000,
         net_total_out_bytes: 420_000_000,
+        net_link_up: true,
     };
     let mut hist = ResourceHistory::new();
     for i in 0..40 {
@@ -524,6 +530,8 @@ fn run_flyout_test(path: &Path, opts: &CliOptions) -> Result<()> {
         adapters: &adapters,
         rates: &rates,
         options: StyleOptions::default(),
+        usage: None,
+        latency: None,
     };
     let mut surface = DibSurface::new(w, h)?;
     let mut cmds = TextCmdList::new();
@@ -575,6 +583,8 @@ fn bench_style_render(
         adapters: &adapters,
         rates: &rates,
         options,
+        usage: None,
+        latency: None,
     };
 
     // Warm up renderer caches, fonts, and surfaces outside the timed region.
@@ -784,7 +794,7 @@ fn run() -> Result<()> {
     let opts = parse_args()?;
     if opts.help {
         println!(
-            "netspeedbar v2.2.0 (ARM64 & x86_64)\n  --list-adapters\n  --cli [--bits] [--adapter <idx>] [--count <n>]\n  --render-test <out.bmp> [--style <neon|spark|wave|tile|pulse|rings|gauge|terminal|liquid_glass|heat_map|stacked_area|led_meter|orbit|spectrum|classic>] [--mode <resource_monitor|net_speed|compact_pill|compact_card>] [--backend d2d|gdi] [--theme dark|light] [--dpi <96|144|192>] [--taskbar-dip <32|48>] [--single-line]\n  --flyout-test <out.bmp> [--style <...>] [--theme dark|light] [--dpi <96|144|192>]\n  --bench-render [--count <n>] [--style <...>] [--mode <...>] [--backend d2d|gdi] [--theme dark|light] [--dpi <96|144|192>] [--taskbar-dip <32|48>] [--single-line] [--bits]\n  --measure-memory [--backend d2d|gdi] [--style <...>]\n  --stats [--stats-interval <sec>] [--stats-count <n>] [--bits] [--adapter <idx>]"
+            "netspeedbar v2.3.0 (ARM64 & x86_64)\n  --list-adapters\n  --cli [--bits] [--adapter <idx>] [--count <n>]\n  --render-test <out.bmp> [--style <neon|spark|wave|tile|pulse|rings|gauge|terminal|liquid_glass|heat_map|stacked_area|led_meter|orbit|spectrum|classic>] [--mode <resource_monitor|net_speed|compact_pill|compact_card>] [--backend d2d|gdi] [--theme dark|light] [--dpi <96|144|192>] [--taskbar-dip <32|48>] [--single-line]\n  --flyout-test <out.bmp> [--style <...>] [--theme dark|light] [--dpi <96|144|192>]\n  --bench-render [--count <n>] [--style <...>] [--mode <...>] [--backend d2d|gdi] [--theme dark|light] [--dpi <96|144|192>] [--taskbar-dip <32|48>] [--single-line] [--bits]\n  --measure-memory [--backend d2d|gdi] [--style <...>]\n  --stats [--stats-interval <sec>] [--stats-count <n>] [--bits] [--adapter <idx>]"
         );
         return Ok(());
     }

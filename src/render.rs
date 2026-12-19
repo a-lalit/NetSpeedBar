@@ -1001,6 +1001,7 @@ mod tests {
             net_down_bps: 148.0 * 1024.0 * 1024.0,
             net_total_in_bytes: 9_850_000_000,
             net_total_out_bytes: 1_420_000_000,
+            net_link_up: true,
         };
         let mut hist = ResourceHistory::new();
         hist.push_sample(80.0, 50.0, 30.0, 100.0, 100.0, 148_000_000.0, 12_400_000.0);
@@ -1013,6 +1014,8 @@ mod tests {
             adapters: &[],
             rates: &[],
             options,
+            usage: None,
+            latency: None,
         };
 
         for style in StyleTheme::ALL {
