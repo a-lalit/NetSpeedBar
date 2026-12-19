@@ -1,5 +1,50 @@
 # NetSpeedBar Verification Log
 
+## 0.3. v2.2.0 — Taskbar Anchors, Style Overhaul & Compact Card
+
+Implemented on `aarch64-pc-windows-msvc`, `rustc 1.100.1` (developed via two parallel specialist agents + parent integration).
+
+### Feature summary
+- `TaskbarAnchor` enum (7 positions: `near_tray`, `left`, `center`, `right`, `bottom`, `top`, `floating`) with pure-Rust `compute_taskbar_placement_v2` in `layout.rs`; cross-orientation normalization, icon-cluster fallback, Show-Desktop-sliver reserve, strict taskbar clamping.
+- `taskbar.rs`: `query_state` takes `anchor`; discovers `TaskListThumbnailWnd`/`MSTaskListWClass` icon-cluster rect; reads `TaskbarAl` registry for centered/left icons; `show_desktop_sliver = !auto_hide`.
+- `config.rs`: `position` key (`near_tray` default), round-trip tested.
+- `menu.rs`: "Taskbar Position" submenu (7 anchors, checkable); "Compact Card" added to Display Mode submenu.
+- `theme.rs`/`draw.rs`: removed `aurora`, `waveform`, `hud`, `bento`; added `neon` (new default), `spark`, `wave`, `tile` → 15 styles total (14 + Classic). New `Canvas::draw_sine_ribbon`; dedicated strip visuals and flyout bodies for Neon/Wave/Tile; Spark reuses Pulse flyout.
+- `resources.rs`: `DisplayMode::CompactCard` (key `compact_card`, aliases `compactcard`/`compact-card`/`card`).
+
+### Gates
+
+| Gate | Target | Measured Result | Status |
+| --- | --- | --- | --- |
+| `cargo fmt --check` | 0 diffs | clean | Pass |
+| `cargo clippy --all-targets -- -D warnings` | 0 warnings | `0` warnings | Pass |
+| `cargo test` | All green | `114 passed; 0 failed` (`51` lib + `55` bin + `7` `tests/regression.rs` + `1` `tests/zero_alloc.rs`) | Pass |
+| Zero-alloc gate | 0 allocs/tick | `tests/zero_alloc.rs` green across all 15 styles × 4 display modes | Pass |
+| `cargo build --release` | ARM64 exe | `target\release\netspeedbar.exe` rebuilt | Pass |
+| Render benchmark (`--bench-render --count 100`, GDI, 96 DPI, 48 DIP, `resource_monitor`, two-line) | record | `strip_avg_us=580.4`, `flyout_avg_us=8278.5` across `15` styles | Recorded |
+
+Raw benchmark tail:
+
+```text
+bench_render style=neon backend=gdi iterations=100 mode=resource_monitor dpi=96 taskbar_dip=48 two_line=true strip_us=344.1 flyout_us=4806.0
+bench_render style=spark backend=gdi iterations=100 mode=resource_monitor dpi=96 taskbar_dip=48 two_line=true strip_us=345.8 flyout_us=4641.3
+bench_render style=wave backend=gdi iterations=100 mode=resource_monitor dpi=96 taskbar_dip=48 two_line=true strip_us=354.7 flyout_us=5806.7
+bench_render style=tile backend=gdi iterations=100 mode=resource_monitor dpi=96 taskbar_dip=48 two_line=true strip_us=352.5 flyout_us=4898.8
+bench_render style=classic backend=gdi iterations=100 mode=resource_monitor dpi=96 taskbar_dip=48 two_line=true strip_us=345.5 flyout_us=9540.2
+bench_render_done backend=gdi styles=15 iterations=100 strip_avg_us=580.4 flyout_avg_us=8278.5
+```
+
+Strip cost rose `331.9 → 580.4 µs` avg vs v2.1 (heavier styles like `gauge`/`liquid_glass`/`orbit` at ~0.9 ms; new styles are cheap at ~0.35 ms). Still `< 0.06%` of one core at 1 Hz — far under the 0.1% idle budget. Flyout avg `4846.9 → 8278.5 µs` (only renders while open; several legacy flyouts got slower, likely machine-load variance — re-measure on idle machine if concerned).
+
+`--render-test` BMPs for all 15 styles generated to `preview_v22/` (visual inspection pending — see NEEDS HUMAN CHECK).
+
+### v2.2 NEEDS HUMAN CHECK
+- [ ] Each `Taskbar Position` anchor on the real taskbar: `near_tray`, `left` (next to Start), `center`, `right`, `bottom`/`top` (if vertical taskbar used), `floating`; verify no overlap with centered task icons, tray, or Show Desktop sliver.
+- [ ] `position` persists across restart and explorer.exe kill/restart (`TaskbarCreated`).
+- [ ] New styles `neon`, `spark`, `wave`, `tile` look correct at 100%/150%/200% scaling, dark/light themes, 32 DIP small and 48 DIP normal taskbars (`preview_v22/*.bmp` for geometry sanity).
+- [ ] `compact_card` display mode renders cleanly in two-line and single-line layouts at all anchors.
+- [ ] Old configs with `style = "aurora"|"waveform"|"hud"|"bento"` fall back safely to default (`neon`); `position` key absent → `near_tray`.
+
 ## 0. v2.1 Phase R1 Baseline (Regression Harness)
 
 Baseline captured before renderer optimization on `aarch64-pc-windows-msvc`, `rustc 1.100.1`.

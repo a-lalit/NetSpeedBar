@@ -16,6 +16,7 @@ use windows::core::{PCWSTR, PWSTR, w};
 
 use crate::config::{AppConfig, ConfigAdapter};
 use crate::format::{UnitMode, format_speed, format_total_bytes};
+use crate::layout::TaskbarAnchor;
 use crate::rate::{AdapterInfo, AdapterRate};
 use crate::resources::{DisplayMode, ResourceSnapshot, SessionStats, format_gb_pair, format_pct};
 use crate::theme::StyleTheme;
@@ -42,6 +43,7 @@ const CMD_SHOW_DISK: u32 = 1402;
 const CMD_MODE_RESOURCE: u32 = 1050;
 const CMD_MODE_NET_ONLY: u32 = 1051;
 const CMD_MODE_COMPACT: u32 = 1052;
+const CMD_MODE_CARD: u32 = 1053;
 
 const CMD_OFFSET_0: u32 = 1100;
 const CMD_OFFSET_8: u32 = 1101;
@@ -53,10 +55,13 @@ const CMD_STYLE_BASE: u32 = 1200;
 const CMD_ADAPTER_AUTO: u32 = 2000;
 const CMD_ADAPTER_BASE: u32 = 2001;
 
+const CMD_ANCHOR_BASE: u32 = 1500;
+
 pub enum MenuAction {
     ToggleFlyout,
     SetStyle(StyleTheme),
     SetDisplayMode(DisplayMode),
+    SetAnchor(TaskbarAnchor),
     SetUnits(UnitMode),
     SetTwoLines(bool),
     SetOffset(i32),
@@ -133,6 +138,7 @@ pub fn show_context_menu(
         (CMD_MODE_RESOURCE, DisplayMode::ResourceMonitor),
         (CMD_MODE_NET_ONLY, DisplayMode::NetSpeedOnly),
         (CMD_MODE_COMPACT, DisplayMode::CompactPill),
+        (CMD_MODE_CARD, DisplayMode::CompactCard),
     ] {
         let flag = if cfg.display_mode == mode {
             MF_CHECKED
@@ -146,6 +152,29 @@ pub fn show_context_menu(
                 mode_menu.0,
                 MF_STRING | flag,
                 cmd_id as usize,
+                PCWSTR(wide.as_ptr()),
+            )
+        };
+    }
+
+    // SAFETY: Creating Taskbar Position (anchor) submenu.
+    let Ok(anchor_handle) = (unsafe { CreateMenu() }) else {
+        return None;
+    };
+    let anchor_menu = MenuGuard(anchor_handle);
+    for (idx, anchor) in TaskbarAnchor::ALL.iter().enumerate() {
+        let flag = if cfg.position == *anchor {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        };
+        let wide = to_wide_z(anchor.display_name());
+        // SAFETY: Appending anchor option with valid null-terminated UTF-16 label.
+        let _ = unsafe {
+            AppendMenuW(
+                anchor_menu.0,
+                MF_STRING | flag,
+                (CMD_ANCHOR_BASE + idx as u32) as usize,
                 PCWSTR(wide.as_ptr()),
             )
         };
@@ -358,6 +387,14 @@ pub fn show_context_menu(
         );
         std::mem::forget(mode_menu);
 
+        let _ = AppendMenuW(
+            main_menu.0,
+            MF_POPUP,
+            anchor_menu.0.0 as usize,
+            w!("Taskbar Position"),
+        );
+        std::mem::forget(anchor_menu);
+
         let _ = AppendMenuW(main_menu.0, MF_POPUP, units_menu.0.0 as usize, w!("Units"));
         std::mem::forget(units_menu);
 
@@ -462,6 +499,7 @@ pub fn show_context_menu(
         CMD_MODE_RESOURCE => Some(MenuAction::SetDisplayMode(DisplayMode::ResourceMonitor)),
         CMD_MODE_NET_ONLY => Some(MenuAction::SetDisplayMode(DisplayMode::NetSpeedOnly)),
         CMD_MODE_COMPACT => Some(MenuAction::SetDisplayMode(DisplayMode::CompactPill)),
+        CMD_MODE_CARD => Some(MenuAction::SetDisplayMode(DisplayMode::CompactCard)),
         CMD_UNITS_BYTES => Some(MenuAction::SetUnits(UnitMode::Bytes)),
         CMD_UNITS_BITS => Some(MenuAction::SetUnits(UnitMode::Bits)),
         CMD_LAYOUT_TWO_LINE => Some(MenuAction::SetTwoLines(true)),
@@ -483,10 +521,18 @@ pub fn show_context_menu(
         CMD_RELOAD_CONFIG => Some(MenuAction::ReloadConfig),
         CMD_EXIT => Some(MenuAction::Exit),
         CMD_ADAPTER_AUTO => Some(MenuAction::SetAdapter(ConfigAdapter::Auto)),
-        other => adapter_ids
-            .iter()
-            .find(|&&(id, _)| id == other)
-            .map(|&(_, luid)| MenuAction::SetAdapter(ConfigAdapter::Luid(luid))),
+        other => {
+            if other >= CMD_ANCHOR_BASE && other < CMD_ANCHOR_BASE + TaskbarAnchor::ALL.len() as u32
+            {
+                let idx = (other - CMD_ANCHOR_BASE) as usize;
+                Some(MenuAction::SetAnchor(TaskbarAnchor::ALL[idx]))
+            } else {
+                adapter_ids
+                    .iter()
+                    .find(|&&(id, _)| id == other)
+                    .map(|&(_, luid)| MenuAction::SetAdapter(ConfigAdapter::Luid(luid)))
+            }
+        }
     }
 }
 

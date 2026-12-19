@@ -84,6 +84,7 @@ fn strip_render_is_deterministic_bounded_and_opaque_for_hit_testing() {
         DisplayMode::ResourceMonitor,
         DisplayMode::NetSpeedOnly,
         DisplayMode::CompactPill,
+        DisplayMode::CompactCard,
     ];
     let mut cmds = TextCmdList::new();
     let options = StyleOptions::default();

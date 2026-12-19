@@ -459,9 +459,12 @@ impl<S: AdapterSampler, Y: SystemSampler> WindowState<S, Y> {
         force_render: bool,
         force_zorder: bool,
     ) -> Result<()> {
-        let mut snap =
-            self.placer
-                .query_state(self.widget_width, self.cfg.two_lines, self.cfg.offset_dip);
+        let mut snap = self.placer.query_state(
+            self.widget_width,
+            self.cfg.two_lines,
+            self.cfg.offset_dip,
+            self.cfg.position,
+        );
 
         let resumed = self.power.set_hidden(!snap.placement.visible);
         if resumed {
@@ -478,9 +481,12 @@ impl<S: AdapterSampler, Y: SystemSampler> WindowState<S, Y> {
             self.metrics = snap.metrics;
             self.widget_width = measured_w;
             self.widget_height = measured_h;
-            snap =
-                self.placer
-                    .query_state(self.widget_width, self.cfg.two_lines, self.cfg.offset_dip);
+            snap = self.placer.query_state(
+                self.widget_width,
+                self.cfg.two_lines,
+                self.cfg.offset_dip,
+                self.cfg.position,
+            );
         }
 
         if !snap.placement.visible {
@@ -561,6 +567,7 @@ impl<S: AdapterSampler, Y: SystemSampler> WindowState<S, Y> {
         let refresh_changed = new_cfg.refresh_ms != self.cfg.refresh_ms;
         let layout_changed = new_cfg.two_lines != self.cfg.two_lines
             || new_cfg.offset_dip != self.cfg.offset_dip
+            || new_cfg.position != self.cfg.position
             || new_cfg.style != self.cfg.style
             || new_cfg.display_mode != self.cfg.display_mode;
 
@@ -629,6 +636,12 @@ impl<S: AdapterSampler, Y: SystemSampler> WindowState<S, Y> {
             MenuAction::SetDisplayMode(mode) => {
                 let mut next = self.cfg.clone();
                 next.display_mode = mode;
+                self.apply_config(hwnd, next);
+                self.save_config();
+            }
+            MenuAction::SetAnchor(anchor) => {
+                let mut next = self.cfg.clone();
+                next.position = anchor;
                 self.apply_config(hwnd, next);
                 self.save_config();
             }
@@ -1042,7 +1055,7 @@ pub fn create_and_start_live_window<S: AdapterSampler + 'static, Y: SystemSample
     .map_err(|e| AppError::Win32("CreateWindowExW", e.code().0 as u32))?;
 
     let mut placer = Box::new(LayeredTaskbarPlacer::new(hwnd));
-    let initial = placer.query_state(200, cfg.two_lines, cfg.offset_dip);
+    let initial = placer.query_state(200, cfg.two_lines, cfg.offset_dip, cfg.position);
     let (widget_width, widget_height) =
         renderer.measure_size(initial.metrics, cfg.style, cfg.display_mode)?;
     let theme = read_taskbar_theme();

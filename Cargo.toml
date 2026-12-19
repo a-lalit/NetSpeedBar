@@ -1,8 +1,8 @@
 [package]
 name = "netspeedbar"
-version = "2.1.0"
+version = "2.2.0"
 edition = "2024"
-description = "Lightweight native Windows 11 (ARM64 & x86_64) taskbar network & resource monitor with 10 theme styles"
+description = "Lightweight native Windows 11 (ARM64 & x86_64) taskbar network & resource monitor with 14 theme styles"
 
 [lib]
 name = "netspeedbar"

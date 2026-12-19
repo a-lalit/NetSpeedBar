@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::Result;
 use crate::format::UnitMode;
+use crate::layout::TaskbarAnchor;
 use crate::resources::DisplayMode;
 use crate::theme::{Rgba, StyleOptions, StyleTheme};
 
@@ -41,6 +42,7 @@ pub enum ConfigAdapter {
 pub struct AppConfig {
     pub units: UnitMode,
     pub two_lines: bool,
+    pub position: TaskbarAnchor,
     pub adapter: ConfigAdapter,
     pub offset_dip: i32,
     pub smoothing: f64,
@@ -60,10 +62,11 @@ impl Default for AppConfig {
         Self {
             units: UnitMode::Bytes,
             two_lines: true,
+            position: TaskbarAnchor::NearTray,
             adapter: ConfigAdapter::Auto,
             offset_dip: DEFAULT_OFFSET_DIP,
             smoothing: 0.0,
-            style: StyleTheme::Pulse,
+            style: StyleTheme::Neon,
             display_mode: DisplayMode::ResourceMonitor,
             refresh_ms: 1000,
             animate: true,
@@ -113,6 +116,11 @@ impl AppConfig {
                         cfg.two_lines = true;
                     } else if val.eq_ignore_ascii_case("single_line") {
                         cfg.two_lines = false;
+                    }
+                }
+                "position" | "taskbar_position" | "anchor" => {
+                    if let Some(anchor) = TaskbarAnchor::from_key(val) {
+                        cfg.position = anchor;
                     }
                 }
                 "adapter" => {
@@ -218,6 +226,7 @@ impl AppConfig {
         };
         let style_str = self.style.as_key();
         let mode_str = self.display_mode.as_key();
+        let position_str = self.position.as_key();
         let animate_str = if self.animate { "true" } else { "false" };
         let accent_str = self.accent.map_or_else(
             || String::from("none"),
@@ -227,7 +236,7 @@ impl AppConfig {
         let show_ram_str = if self.show_ram { "true" } else { "false" };
         let show_disk_str = if self.show_disk { "true" } else { "false" };
         format!(
-            "# NetSpeedBar v2 configuration\nunits = \"{units_str}\"\nlayout = \"{layout_str}\"\nadapter = \"{adapter_line}\"\noffset_dip = {}\nsmoothing = {:.2}\nstyle = \"{style_str}\"\ndisplay_mode = \"{mode_str}\"\nrefresh_ms = {}\nanimate = {animate_str}\naccent = \"{accent_str}\"\nopacity = {}\nshow_cpu = {show_cpu_str}\nshow_ram = {show_ram_str}\nshow_disk = {show_disk_str}\n",
+            "# NetSpeedBar v2 configuration\nunits = \"{units_str}\"\nlayout = \"{layout_str}\"\nposition = \"{position_str}\"\nadapter = \"{adapter_line}\"\noffset_dip = {}\nsmoothing = {:.2}\nstyle = \"{style_str}\"\ndisplay_mode = \"{mode_str}\"\nrefresh_ms = {}\nanimate = {animate_str}\naccent = \"{accent_str}\"\nopacity = {}\nshow_cpu = {show_cpu_str}\nshow_ram = {show_ram_str}\nshow_disk = {show_disk_str}\n",
             self.offset_dip.clamp(0, 200),
             self.smoothing.clamp(0.0, 0.90),
             self.refresh_ms.clamp(250, 10_000),
@@ -279,10 +288,11 @@ mod tests {
         let def = AppConfig::default();
         assert_eq!(def.units, UnitMode::Bytes);
         assert!(def.two_lines);
+        assert_eq!(def.position, TaskbarAnchor::NearTray);
         assert_eq!(def.adapter, ConfigAdapter::Auto);
         assert_eq!(def.offset_dip, 8);
         assert_eq!(def.smoothing, 0.0);
-        assert_eq!(def.style, StyleTheme::Pulse);
+        assert_eq!(def.style, StyleTheme::Neon);
         assert_eq!(def.display_mode, DisplayMode::ResourceMonitor);
         assert_eq!(def.refresh_ms, 1000);
         assert!(def.animate);
@@ -297,6 +307,7 @@ mod tests {
 # NetSpeedBar config
 units = "bits"
 layout = "single_line"
+position = "taskbar_center"
 adapter = "index:5"
 offset_dip = 16
 smoothing = 0.25
@@ -313,6 +324,7 @@ show_disk = false
         );
         assert_eq!(parsed.units, UnitMode::Bits);
         assert!(!parsed.two_lines);
+        assert_eq!(parsed.position, TaskbarAnchor::TaskbarCenter);
         assert_eq!(parsed.adapter, ConfigAdapter::Index(5));
         assert_eq!(parsed.offset_dip, 16);
         assert!((parsed.smoothing - 0.25).abs() < 1e-9);
@@ -332,6 +344,7 @@ show_disk = false
         let cfg = AppConfig {
             units: UnitMode::Bits,
             two_lines: false,
+            position: TaskbarAnchor::FloatingDesktop,
             adapter: ConfigAdapter::Index(12),
             offset_dip: 24,
             smoothing: 0.35,
@@ -349,6 +362,7 @@ show_disk = false
         let reparsed = AppConfig::parse(&serialized);
         assert_eq!(reparsed.units, cfg.units);
         assert_eq!(reparsed.two_lines, cfg.two_lines);
+        assert_eq!(reparsed.position, cfg.position);
         assert_eq!(reparsed.adapter, cfg.adapter);
         assert_eq!(reparsed.offset_dip, cfg.offset_dip);
         assert!((reparsed.smoothing - cfg.smoothing).abs() < 1e-6);
@@ -379,7 +393,7 @@ style = "invalid_theme"
         assert_eq!(partial.adapter, ConfigAdapter::Auto);
         assert_eq!(partial.offset_dip, 200);
         assert!((partial.smoothing - 0.90).abs() < 1e-9);
-        assert_eq!(partial.style, StyleTheme::Pulse);
+        assert_eq!(partial.style, StyleTheme::Neon);
 
         let negative = AppConfig::parse("offset_dip = -50\nsmoothing = NaN\n");
         assert_eq!(negative.offset_dip, 0);
@@ -407,10 +421,11 @@ style = "invalid_theme"
         let cfg = AppConfig {
             units: UnitMode::Bits,
             two_lines: false,
+            position: TaskbarAnchor::TaskbarRight,
             adapter: ConfigAdapter::Index(7),
             offset_dip: 14,
             smoothing: 0.2,
-            style: StyleTheme::Bento,
+            style: StyleTheme::Neon,
             display_mode: DisplayMode::ResourceMonitor,
             refresh_ms: 1000,
             animate: true,
@@ -427,6 +442,7 @@ style = "invalid_theme"
         let cfg2 = AppConfig {
             units: UnitMode::Bytes,
             two_lines: true,
+            position: TaskbarAnchor::TaskbarTop,
             adapter: ConfigAdapter::Luid(0x0006_0000_0100_0000),
             offset_dip: 10,
             smoothing: 0.0,
@@ -453,5 +469,40 @@ style = "invalid_theme"
 
         let by_name = AppConfig::parse("adapter = \"name:Wi-Fi\"\n");
         assert_eq!(by_name.adapter, ConfigAdapter::Name(String::from("Wi-Fi")));
+    }
+
+    #[test]
+    fn position_parses_all_anchors_and_unknown_falls_back() {
+        for anchor in TaskbarAnchor::ALL {
+            let text = format!("position = \"{}\"\n", anchor.as_key());
+            assert_eq!(AppConfig::parse(&text).position, anchor);
+        }
+        // Aliases and case-insensitivity.
+        assert_eq!(
+            AppConfig::parse("position = \"Taskbar_Right\"\n").position,
+            TaskbarAnchor::TaskbarRight
+        );
+        assert_eq!(
+            AppConfig::parse("taskbar_position = \"floating_desktop\"\n").position,
+            TaskbarAnchor::FloatingDesktop
+        );
+        // Unknown values keep the default.
+        assert_eq!(
+            AppConfig::parse("position = \"sideways\"\n").position,
+            TaskbarAnchor::NearTray
+        );
+        // Legacy configs without the key keep the default.
+        assert_eq!(AppConfig::parse("").position, TaskbarAnchor::NearTray);
+    }
+
+    #[test]
+    fn position_serializes_in_toml_output() {
+        let cfg = AppConfig {
+            position: TaskbarAnchor::TaskbarLeft,
+            ..AppConfig::default()
+        };
+        let toml = cfg.to_toml_string();
+        assert!(toml.contains("position = \"left\""), "{toml}");
+        assert_eq!(AppConfig::parse(&toml).position, TaskbarAnchor::TaskbarLeft);
     }
 }

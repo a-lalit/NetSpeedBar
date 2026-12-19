@@ -207,7 +207,7 @@ fn parse_args() -> Result<CliOptions> {
                     .next()
                     .ok_or(AppError::InvalidArg("--style requires a style key"))?;
                 let parsed = StyleTheme::from_key(&val).ok_or(AppError::InvalidArg(
-                    "--style must be pulse|rings|gauge|terminal|liquid_glass|heat_map|bento|stacked_area|led_meter|orbit|classic",
+                    "--style must be neon|spark|wave|tile|pulse|rings|gauge|terminal|liquid_glass|heat_map|stacked_area|led_meter|orbit|spectrum|classic",
                 ))?;
                 opts.style = Some(parsed);
             }
@@ -216,7 +216,7 @@ fn parse_args() -> Result<CliOptions> {
                     .next()
                     .ok_or(AppError::InvalidArg("--mode requires a display mode"))?;
                 let parsed = DisplayMode::from_key(&val).ok_or(AppError::InvalidArg(
-                    "--mode must be resource_monitor|net_speed|compact_pill",
+                    "--mode must be resource_monitor|net_speed|compact_pill|compact_card",
                 ))?;
                 opts.display_mode = Some(parsed);
             }
@@ -467,7 +467,7 @@ fn run_render_test(path: &Path, opts: &CliOptions) -> Result<()> {
     let mut renderer = make_renderer(opts.backend)?;
     let backend_name = renderer.name();
     let theme = opts.theme.unwrap_or_else(render::read_taskbar_theme);
-    let style = opts.style.unwrap_or(StyleTheme::Pulse);
+    let style = opts.style.unwrap_or(StyleTheme::Neon);
     let mode = opts.display_mode.unwrap_or(DisplayMode::ResourceMonitor);
     let taskbar_px = (opts.taskbar_dip * opts.dpi as i32 + 48) / 96;
     let metrics = compute_layout_metrics(taskbar_px, opts.dpi, opts.two_line);
@@ -507,7 +507,7 @@ fn run_flyout_test(path: &Path, opts: &CliOptions) -> Result<()> {
     let w = (FLYOUT_WIDTH_DIP * dpi as i32 + 48) / 96;
     let h = (FLYOUT_HEIGHT_DIP * dpi as i32 + 48) / 96;
     let theme = opts.theme.unwrap_or_else(render::read_taskbar_theme);
-    let style = opts.style.unwrap_or(StyleTheme::Pulse);
+    let style = opts.style.unwrap_or(StyleTheme::Neon);
     let units = if opts.bits {
         UnitMode::Bits
     } else {
@@ -784,7 +784,7 @@ fn run() -> Result<()> {
     let opts = parse_args()?;
     if opts.help {
         println!(
-            "netspeedbar v2.1.0 (ARM64 & x86_64)\n  --list-adapters\n  --cli [--bits] [--adapter <idx>] [--count <n>]\n  --render-test <out.bmp> [--style <pulse|rings|gauge|terminal|liquid_glass|heat_map|bento|stacked_area|led_meter|orbit|aurora|waveform|hud|spectrum|classic>] [--mode <resource_monitor|net_speed|compact_pill>] [--backend d2d|gdi] [--theme dark|light] [--dpi <96|144|192>] [--taskbar-dip <32|48>] [--single-line]\n  --flyout-test <out.bmp> [--style <...>] [--theme dark|light] [--dpi <96|144|192>]\n  --bench-render [--count <n>] [--style <...>] [--mode <...>] [--backend d2d|gdi] [--theme dark|light] [--dpi <96|144|192>] [--taskbar-dip <32|48>] [--single-line] [--bits]\n  --measure-memory [--backend d2d|gdi] [--style <...>]\n  --stats [--stats-interval <sec>] [--stats-count <n>] [--bits] [--adapter <idx>]"
+            "netspeedbar v2.2.0 (ARM64 & x86_64)\n  --list-adapters\n  --cli [--bits] [--adapter <idx>] [--count <n>]\n  --render-test <out.bmp> [--style <neon|spark|wave|tile|pulse|rings|gauge|terminal|liquid_glass|heat_map|stacked_area|led_meter|orbit|spectrum|classic>] [--mode <resource_monitor|net_speed|compact_pill|compact_card>] [--backend d2d|gdi] [--theme dark|light] [--dpi <96|144|192>] [--taskbar-dip <32|48>] [--single-line]\n  --flyout-test <out.bmp> [--style <...>] [--theme dark|light] [--dpi <96|144|192>]\n  --bench-render [--count <n>] [--style <...>] [--mode <...>] [--backend d2d|gdi] [--theme dark|light] [--dpi <96|144|192>] [--taskbar-dip <32|48>] [--single-line] [--bits]\n  --measure-memory [--backend d2d|gdi] [--style <...>]\n  --stats [--stats-interval <sec>] [--stats-count <n>] [--bits] [--adapter <idx>]"
         );
         return Ok(());
     }

@@ -508,6 +508,59 @@ impl<'a> Canvas<'a> {
         self.stroke_rounded_rect(rect, radius, 1.6, border_color);
     }
 
+    /// Renders a fluid sine-wave ribbon: soft fill under a sinusoidal crest line.
+    /// `amp_frac` scales the crest amplitude (0.0 = flat baseline, 1.0 = full height).
+    /// `phase` shifts the wave horizontally; `cycles` sets wave count across `rect`.
+    /// Allocation-free: iterates pixels directly on the canvas slice.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_sine_ribbon(
+        &mut self,
+        rect: RectPx,
+        cycles: f32,
+        phase: f32,
+        amp_frac: f32,
+        color: Rgba,
+        fill_alpha: u8,
+    ) {
+        let w = rect.width();
+        let h = rect.height();
+        if w <= 2 || h <= 3 {
+            return;
+        }
+        let baseline = rect.bottom as f32 - 1.5;
+        let crest_top = rect.top as f32 + 1.0;
+        let span = (baseline - crest_top).max(2.0);
+        let tau = 2.0 * PI;
+
+        let mut prev: Option<(f32, f32)> = None;
+        for px in 0..w {
+            let frac = if w > 1 {
+                px as f32 / (w - 1) as f32
+            } else {
+                0.0
+            };
+            let wave = (tau * cycles * frac + phase).sin();
+            // Crest rides between baseline - span*amp_frac and baseline.
+            let crest_y = baseline - span * (0.5 + 0.5 * wave) * amp_frac.clamp(0.05, 1.0);
+            let x = rect.left as f32 + px as f32 + 0.5;
+            // Soft fill from crest down to the baseline.
+            let yi0 = (crest_y.ceil() as i32).max(rect.top);
+            for y in yi0..rect.bottom {
+                let depth = ((y as f32 - crest_y) / span.max(1.0)).clamp(0.0, 1.0);
+                let a = (f32::from(fill_alpha) * (1.0 - depth * 0.7)).round() as u8;
+                self.blend_pixel(rect.left + px, y, color.with_alpha(a), 1.0);
+            }
+            if let Some((px0, py0)) = prev {
+                self.draw_line(px0, py0, x, crest_y, 1.6, color);
+            }
+            prev = Some((x, crest_y));
+        }
+        // Bright crest dot at the right edge for a polished tip.
+        if let Some((x, y)) = prev {
+            self.fill_circle(x, y, 1.2, color);
+        }
+    }
+
     /// Renders a horizontal segmented LED bar meter.
     pub fn draw_led_bar_horizontal(
         &mut self,
@@ -638,14 +691,16 @@ pub const fn style_uses_history_visual(style: StyleTheme, mode: DisplayMode) -> 
 
 const fn style_visual_width_dip(style: StyleTheme, mode: DisplayMode) -> i32 {
     if matches!(style, StyleTheme::Classic)
-        || matches!(mode, DisplayMode::NetSpeedOnly)
+        || matches!(mode, DisplayMode::NetSpeedOnly | DisplayMode::CompactCard)
         || (matches!(style, StyleTheme::Terminal) && matches!(mode, DisplayMode::ResourceMonitor))
     {
         return 0;
     }
     match style {
         StyleTheme::Orbit => 32,
-        StyleTheme::Bento => 66,
+        // Tile renders its sub-pills as the full strip layout (no side visual).
+        StyleTheme::Tile => 0,
+        StyleTheme::Neon | StyleTheme::Wave => 64,
         _ => 56,
     }
 }
@@ -671,6 +726,8 @@ pub fn taskbar_widget_size(
         (_, DisplayMode::NetSpeedOnly, LayoutMode::SingleLine) => 178,
         (_, DisplayMode::CompactPill, LayoutMode::TwoLine) => 140,
         (_, DisplayMode::CompactPill, LayoutMode::SingleLine) => 242,
+        (_, DisplayMode::CompactCard, LayoutMode::TwoLine) => 168,
+        (_, DisplayMode::CompactCard, LayoutMode::SingleLine) => 252,
         (StyleTheme::Terminal, DisplayMode::ResourceMonitor, LayoutMode::TwoLine) => 228,
         (StyleTheme::Terminal, DisplayMode::ResourceMonitor, LayoutMode::SingleLine) => 372,
         (_, DisplayMode::ResourceMonitor, LayoutMode::TwoLine) => 226,
@@ -832,6 +889,83 @@ pub fn render_taskbar_strip(
         return;
     }
 
+    // Concept 04 Tile: full-width dual sub-pills (Upload pill + Download pill) with fill levels.
+    // Tile IS the strip layout, so it replaces the generic visual+text composition entirely.
+    if style == StyleTheme::Tile && display_mode == DisplayMode::ResourceMonitor {
+        let pill_gap = scale_px(5, metrics.dpi).max(3);
+        let pill_top = pad + scale_px(1, metrics.dpi);
+        let pill_bottom = height - pad - scale_px(1, metrics.dpi);
+        let pill_w = ((width - pad * 2 - pill_gap) / 2).max(24);
+        let pills = [
+            (
+                RectPx {
+                    left: pad,
+                    top: pill_top,
+                    right: (pad + pill_w).min(width - pad),
+                    bottom: pill_bottom,
+                },
+                "↑",
+                snap.net_up_bps,
+                history.net_up_norm(history.net_up_bps.len().saturating_sub(1)),
+                pal.accent_secondary,
+            ),
+            (
+                RectPx {
+                    left: pad + pill_w + pill_gap,
+                    top: pill_top,
+                    right: (pad + pill_w * 2 + pill_gap).min(width - pad),
+                    bottom: pill_bottom,
+                },
+                "↓",
+                snap.net_down_bps,
+                history.net_down_norm(history.net_down_bps.len().saturating_sub(1)),
+                pal.accent_primary,
+            ),
+        ];
+        let f_px = (metrics.font_size_px - 1).max(9);
+        for (pill, arrow, bps, fill_frac, accent) in pills {
+            let pr = pill;
+            canvas.fill_rounded_rect(pr, pr.height() as f32 * 0.5, pal.card_bg);
+            canvas.stroke_rounded_rect(pr, pr.height() as f32 * 0.5, 1.0, pal.border);
+            // Accent-tinted fill level strip along the pill bottom.
+            let bar_h = scale_px(3, metrics.dpi).max(2);
+            let track = RectPx {
+                left: pr.left + scale_px(4, metrics.dpi),
+                top: pr.bottom - bar_h - scale_px(2, metrics.dpi),
+                right: pr.right - scale_px(4, metrics.dpi),
+                bottom: pr.bottom - scale_px(2, metrics.dpi),
+            };
+            canvas.fill_rounded_rect(track, bar_h as f32 * 0.5, pal.track_bg);
+            let fw = ((track.width() as f32 * fill_frac.clamp(0.02, 1.0)).round() as i32).max(3);
+            canvas.fill_rounded_rect(
+                RectPx {
+                    left: track.left,
+                    top: track.top,
+                    right: (track.left + fw).min(track.right),
+                    bottom: track.bottom,
+                },
+                bar_h as f32 * 0.5,
+                accent,
+            );
+            let speed = format_arrow_speed(arrow, bps, units);
+            text_cmds.push(
+                speed.as_str(),
+                RectPx {
+                    left: pr.left + scale_px(3, metrics.dpi),
+                    top: pr.top,
+                    right: pr.right - scale_px(3, metrics.dpi),
+                    bottom: track.top - scale_px(1, metrics.dpi),
+                },
+                f_px,
+                true,
+                false,
+                TextAlign::Center,
+                accent,
+            );
+        }
+        return;
+    }
+
     let vis_w_dip = style_visual_width_dip(style, display_mode);
     let show_visual = vis_w_dip > 0;
     let vis_w = if show_visual {
@@ -866,16 +1000,8 @@ pub fn render_taskbar_strip(
     };
     let text_right = width - pad - 2;
     let mid_y = height / 2;
-    let bar_text_primary = if style == StyleTheme::Bento {
-        Rgba::rgb(0xF8, 0xFA, 0xFC)
-    } else {
-        pal.text_primary
-    };
-    let bar_text_muted = if style == StyleTheme::Bento {
-        Rgba::rgb(0xA1, 0xA1, 0xAA)
-    } else {
-        pal.text_muted
-    };
+    let bar_text_primary = pal.text_primary;
+    let bar_text_muted = pal.text_muted;
 
     match display_mode {
         DisplayMode::NetSpeedOnly => {
@@ -1123,6 +1249,84 @@ pub fn render_taskbar_strip(
                 );
             }
         }
+        DisplayMode::CompactCard => {
+            // Unified floating card: ↓/↑ speeds on the left, mini utilization ring on the right.
+            let f_px = (metrics.font_size_px - 1).max(9);
+            let card = RectPx {
+                left: text_left,
+                top: pad + scale_px(1, metrics.dpi),
+                right: text_right,
+                bottom: height - pad - scale_px(1, metrics.dpi),
+            };
+            let card_r = (card.height() as f32 * 0.5).clamp(6.0, 16.0);
+            canvas.fill_rounded_rect(card, card_r, pal.card_bg);
+            canvas.stroke_rounded_rect(card, card_r, 1.0, pal.border);
+
+            // Mini utilization ring fed by normalized net throughput (down+up average).
+            let ring_r = (card.height() as f32 * 0.30).clamp(5.0, 11.0);
+            let rcx = card.right as f32 - ring_r - scale_px(7, metrics.dpi) as f32;
+            let rcy = (card.top + card.bottom) as f32 * 0.5;
+            let dn_n = history.net_down_norm(history.net_down_bps.len().saturating_sub(1));
+            let up_n = history.net_up_norm(history.net_up_bps.len().saturating_sub(1));
+            let util = f32::midpoint(dn_n, up_n).clamp(0.0, 1.0);
+            canvas.draw_arc(rcx, rcy, ring_r, 2.0, 0.0, 360.0, pal.track_bg);
+            canvas.draw_arc(rcx, rcy, ring_r, 2.0, 0.0, util * 360.0, pal.accent_primary);
+
+            let speeds_right = (rcx as i32 - scale_px(6, metrics.dpi)).max(card.left + 1);
+            let speeds_rect = RectPx {
+                left: card.left + scale_px(4, metrics.dpi),
+                top: card.top,
+                right: speeds_right.min(card.right - scale_px(2, metrics.dpi)),
+                bottom: card.bottom,
+            };
+            let up = format_arrow_speed("↑", snap.net_up_bps, units);
+            let down = format_arrow_speed("↓", snap.net_down_bps, units);
+            if metrics.mode == LayoutMode::TwoLine {
+                let mid_y = i32::midpoint(card.top, card.bottom);
+                text_cmds.push(
+                    up.as_str(),
+                    RectPx {
+                        left: speeds_rect.left,
+                        top: card.top,
+                        right: speeds_rect.right,
+                        bottom: mid_y,
+                    },
+                    f_px,
+                    false,
+                    mono,
+                    TextAlign::Left,
+                    pal.accent_secondary,
+                );
+                text_cmds.push(
+                    down.as_str(),
+                    RectPx {
+                        left: speeds_rect.left,
+                        top: mid_y,
+                        right: speeds_rect.right,
+                        bottom: card.bottom,
+                    },
+                    f_px,
+                    false,
+                    mono,
+                    TextAlign::Left,
+                    bar_text_primary,
+                );
+            } else {
+                let mut combined = StackStr::<48>::empty();
+                combined.push_bytes(up.as_str().as_bytes());
+                combined.push_bytes(b"  ");
+                combined.push_bytes(down.as_str().as_bytes());
+                text_cmds.push(
+                    combined.as_str(),
+                    speeds_rect,
+                    f_px,
+                    false,
+                    mono,
+                    TextAlign::Left,
+                    bar_text_primary,
+                );
+            }
+        }
     }
 }
 
@@ -1135,7 +1339,7 @@ fn draw_taskbar_style_visual(
     pal: &ThemePalette,
     snap: &ResourceSnapshot,
     history: &ResourceHistory,
-    text_cmds: &mut TextCmdList,
+    _text_cmds: &mut TextCmdList,
 ) {
     match style {
         // 01. Pulse: 3 mini rolling sparklines (CPU traffic-light, MEM green, NET fixed blue)
@@ -1370,39 +1574,6 @@ fn draw_taskbar_style_visual(
                 );
             }
         }
-        // 07. Bento: 3 solid colored rounded number tiles (CPU, RAM, Net Ubuntu-orange)
-        StyleTheme::Bento => {
-            let gap = 3;
-            let bw = ((rect.width() - gap * 2) / 3).max(14);
-            let cpu_i = format_int(snap.cpu_pct);
-            let ram_i = format_int(snap.memory.used_pct);
-            let dsk_i = format_int(snap.disk.activity_pct);
-            let f_px = scale_px(10, dpi).max(9);
-            let tiles = [
-                (cpu_i.as_str(), pal.load_color(snap.cpu_pct)),
-                (ram_i.as_str(), pal.load_color(snap.memory.used_pct)),
-                (dsk_i.as_str(), pal.accent_secondary),
-            ];
-            for (i, (num, col)) in tiles.iter().enumerate() {
-                let x = rect.left + i as i32 * (bw + gap);
-                let r = RectPx {
-                    left: x,
-                    top: rect.top + 1,
-                    right: (x + bw).min(rect.right),
-                    bottom: rect.bottom - 1,
-                };
-                canvas.fill_rounded_rect(r, 4.0, *col);
-                text_cmds.push(
-                    num,
-                    r,
-                    f_px,
-                    true,
-                    false,
-                    TextAlign::Center,
-                    Rgba::rgb(255, 255, 255),
-                );
-            }
-        }
         // 08. Stacked Area: 3 outlined square mini stacked-area charts (alert = border outline!)
         StyleTheme::StackedArea => {
             let mut u_buf = [0.0f32; 48];
@@ -1541,159 +1712,138 @@ fn draw_taskbar_style_visual(
                 pal.accent_tertiary,
             );
         }
-        // 11. Aurora: layered network ribbon with CPU/RAM micro-bars and flowing up/down traces.
-        StyleTheme::Aurora => {
-            let card = RectPx {
-                left: rect.left,
-                top: rect.top,
-                right: rect.right,
-                bottom: rect.bottom,
-            };
-            canvas.fill_rounded_rect(card, 5.0, pal.card_bg);
-            canvas.stroke_rounded_rect(card, 5.0, 1.0, pal.border);
-
-            let mut cpu_buf = [0.0f32; 48];
-            let mut ram_buf = [0.0f32; 48];
-            let mut dn_buf = [0.0f32; 48];
-            let mut up_buf = [0.0f32; 48];
-            let cpu_n = fill_series(&history.cpu_pct, 100.0, &mut cpu_buf);
-            let ram_n = fill_series(&history.ram_pct, 100.0, &mut ram_buf);
-            let dn_n = fill_net_down_series(history, &mut dn_buf);
-            let up_n = fill_net_up_series(history, &mut up_buf);
-            let cpu_s: &[f32] = if cpu_n > 0 {
-                &cpu_buf[..cpu_n]
-            } else {
-                &[snap.cpu_pct / 100.0]
-            };
-            let ram_s: &[f32] = if ram_n > 0 {
-                &ram_buf[..ram_n]
-            } else {
-                &[snap.memory.used_pct / 100.0]
-            };
-            let dn_s: &[f32] = if dn_n > 0 { &dn_buf[..dn_n] } else { &[0.0] };
-            let up_s: &[f32] = if up_n > 0 { &up_buf[..up_n] } else { &[0.0] };
-
-            let gap = 3;
-            let top_h = ((rect.height() * 2) / 5).max(8);
-            let mini_w = ((rect.width() - gap) / 2).max(8);
-            for (i, (series, color)) in [
-                (cpu_s, pal.load_color(snap.cpu_pct)),
-                (ram_s, pal.accent_quaternary),
-            ]
-            .iter()
-            .enumerate()
-            {
-                let x = rect.left + i as i32 * (mini_w + gap);
-                canvas.draw_sparkline(
-                    RectPx {
-                        left: x,
-                        top: rect.top + 1,
-                        right: (x + mini_w).min(rect.right),
-                        bottom: rect.top + top_h,
-                    },
-                    series,
-                    *color,
-                    90,
-                );
-            }
-            let net_rect = RectPx {
-                left: rect.left + 1,
-                top: rect.top + top_h + gap,
-                right: rect.right - 1,
-                bottom: rect.bottom - 1,
-            };
-            canvas.draw_sparkline(net_rect, dn_s, pal.accent_primary, 70);
-            canvas.draw_sparkline(net_rect, up_s, pal.accent_secondary, 55);
-        }
-        // 12. Waveform: oscilloscope grid with down (cyan) and up (green) traces.
-        StyleTheme::Waveform => {
-            let card = RectPx {
-                left: rect.left,
-                top: rect.top,
-                right: rect.right,
-                bottom: rect.bottom,
-            };
-            canvas.fill_rounded_rect(card, 3.0, pal.card_bg);
-            canvas.stroke_rounded_rect(card, 3.0, 1.0, pal.border);
-
-            for i in 1..3 {
-                let y = rect.top + rect.height() * i / 3;
-                canvas.draw_line(
-                    rect.left as f32 + 2.0,
-                    y as f32,
-                    rect.right as f32 - 2.0,
-                    y as f32,
-                    1.0,
-                    pal.track_bg,
-                );
-            }
-
-            let mut dn_buf = [0.0f32; 48];
-            let mut up_buf = [0.0f32; 48];
-            let dn_n = fill_net_down_series(history, &mut dn_buf);
-            let up_n = fill_net_up_series(history, &mut up_buf);
-            let dn_s: &[f32] = if dn_n > 0 { &dn_buf[..dn_n] } else { &[0.0] };
-            let up_s: &[f32] = if up_n > 0 { &up_buf[..up_n] } else { &[0.0] };
-
-            for (series, color, lift) in [
-                (dn_s, pal.accent_primary, 0.0f32),
-                (up_s, pal.accent_secondary, 0.24f32),
-            ] {
-                let segs = series.len().saturating_sub(1).max(1);
-                let mut prev: Option<(f32, f32)> = None;
-                for i in 0..=segs {
-                    let frac = i as f32 / segs as f32;
-                    let x = rect.left as f32 + 2.0 + frac * (rect.width() as f32 - 4.0);
-                    let y = rect.bottom as f32
-                        - 3.0
-                        - (series[i.min(series.len() - 1)].clamp(0.0, 1.0) * 0.62 + lift)
-                            * (rect.height() as f32 - 7.0);
-                    if let Some((px, py)) = prev {
-                        canvas.draw_line(px, py, x, y, 1.5, color);
-                    }
-                    prev = Some((x, y));
-                }
-            }
-        }
-        // 13. HUD: tactical 270-degree target rings for CPU/RAM/Net with center pip.
-        StyleTheme::Hud => {
+        // 01. Neon: concentric glow rings + dual net arcs (outer = download cyan, inner = upload violet)
+        StyleTheme::Neon => {
             let cx = (rect.left + rect.right) as f32 * 0.5;
             let cy = (rect.top + rect.bottom) as f32 * 0.5;
-            let r_outer = (rect.width().min(rect.height()) as f32 * 0.44).clamp(7.0, 13.0);
+            let r = (rect.width().min(rect.height()) as f32 * 0.40).clamp(6.0, 13.0);
             let dn_frac = history.net_down_norm(history.net_down_bps.len().saturating_sub(1));
-            canvas.draw_arc(cx, cy, r_outer + 2.0, 1.0, 0.0, 360.0, pal.border);
-            canvas.draw_arc(cx, cy, r_outer, 2.0, 225.0, 270.0, pal.track_bg);
+            let up_frac = history.net_up_norm(history.net_up_bps.len().saturating_sub(1));
+            // Layered glow: soft violet halo + cyan mid-ring + dark track base.
             canvas.draw_arc(
                 cx,
                 cy,
-                r_outer,
-                2.0,
-                225.0,
-                (snap.cpu_pct / 100.0) * 270.0,
+                r + 3.2,
+                3.6,
+                0.0,
+                360.0,
+                pal.accent_secondary.with_alpha(46),
+            );
+            canvas.draw_arc(
+                cx,
+                cy,
+                r + 1.4,
+                2.6,
+                0.0,
+                360.0,
+                pal.accent_primary.with_alpha(64),
+            );
+            canvas.draw_arc(cx, cy, r, 2.2, 0.0, 360.0, pal.track_bg);
+            // Dual net arcs.
+            canvas.draw_arc(
+                cx,
+                cy,
+                r,
+                2.2,
+                0.0,
+                dn_frac.max(0.10) * 360.0,
                 pal.accent_primary,
             );
-            canvas.draw_arc(cx, cy, r_outer - 3.4, 1.8, 225.0, 270.0, pal.track_bg);
             canvas.draw_arc(
                 cx,
                 cy,
-                r_outer - 3.4,
-                1.8,
-                225.0,
-                (snap.memory.used_pct / 100.0) * 270.0,
+                (r - 3.4).max(2.0),
+                1.9,
+                0.0,
+                up_frac.max(0.08) * 360.0,
                 pal.accent_secondary,
             );
-            canvas.draw_arc(cx, cy, r_outer - 6.6, 1.5, 225.0, 270.0, pal.track_bg);
-            canvas.draw_arc(
-                cx,
-                cy,
-                r_outer - 6.6,
-                1.5,
-                225.0,
-                dn_frac.max(0.10) * 270.0,
-                pal.accent_tertiary,
-            );
-            canvas.fill_circle(cx, cy, 1.8, pal.text_primary);
+            canvas.fill_circle(cx, cy, 1.6, pal.text_primary);
         }
+        // 02. Spark: dual sparkline micro-strip (down top, up bottom) + traffic-light status dot.
+        StyleTheme::Spark => {
+            let mut dn_buf = [0.0f32; 48];
+            let mut up_buf = [0.0f32; 48];
+            let dn_n = fill_net_down_series(history, &mut dn_buf);
+            let up_n = fill_net_up_series(history, &mut up_buf);
+            let dn_s: &[f32] = if dn_n > 0 { &dn_buf[..dn_n] } else { &[0.0] };
+            let up_s: &[f32] = if up_n > 0 { &up_buf[..up_n] } else { &[0.0] };
+
+            let dot_w = rect.height().min(scale_px(16, dpi)).max(10);
+            let spark_r = RectPx {
+                left: rect.left,
+                top: rect.top + 1,
+                right: rect.right - dot_w - 2,
+                bottom: rect.bottom - 1,
+            };
+            let mid_y = i32::midpoint(spark_r.top, spark_r.bottom);
+            canvas.draw_sparkline(
+                RectPx {
+                    left: spark_r.left,
+                    top: spark_r.top,
+                    right: spark_r.right,
+                    bottom: mid_y,
+                },
+                dn_s,
+                pal.accent_primary,
+                80,
+            );
+            canvas.draw_sparkline(
+                RectPx {
+                    left: spark_r.left,
+                    top: mid_y,
+                    right: spark_r.right,
+                    bottom: spark_r.bottom,
+                },
+                up_s,
+                pal.accent_secondary,
+                80,
+            );
+
+            // Traffic-light status dot driven by the hotter of CPU / RAM.
+            let dcx = rect.right as f32 - dot_w as f32 * 0.5 - 1.0;
+            let dcy = (rect.top + rect.bottom) as f32 * 0.5;
+            let dr = (dot_w as f32 * 0.30).clamp(3.0, 6.0);
+            let load = snap.cpu_pct.max(snap.memory.used_pct);
+            canvas.fill_circle(dcx, dcy, dr + 1.6, pal.track_bg);
+            canvas.fill_circle(dcx, dcy, dr, pal.load_color(load));
+        }
+        // 03. Wave: dual fluid sine ribbons — download (cyan) over upload (violet).
+        StyleTheme::Wave => {
+            let mid = i32::midpoint(rect.top, rect.bottom);
+            let dn_frac = history.net_down_norm(history.net_down_bps.len().saturating_sub(1));
+            let up_frac = history.net_up_norm(history.net_up_bps.len().saturating_sub(1));
+            canvas.draw_sine_ribbon(
+                RectPx {
+                    left: rect.left,
+                    top: rect.top + 1,
+                    right: rect.right,
+                    bottom: mid,
+                },
+                1.7,
+                0.0,
+                0.30 + 0.70 * dn_frac,
+                pal.accent_primary,
+                85,
+            );
+            canvas.draw_sine_ribbon(
+                RectPx {
+                    left: rect.left,
+                    top: mid,
+                    right: rect.right,
+                    bottom: rect.bottom - 1,
+                },
+                1.7,
+                PI,
+                0.30 + 0.70 * up_frac,
+                pal.accent_secondary,
+                85,
+            );
+        }
+        // 04. Tile renders its two sub-pills as the full strip layout in
+        // `render_taskbar_strip`; no side visual is used (vis width = 0).
+        // 15. Classic is pure text; no visual.
+        StyleTheme::Tile | StyleTheme::Classic => {}
         // 14. Spectrum: five compact analyzer bands for CPU/RAM/Disk/Down/Up.
         StyleTheme::Spectrum => {
             let bands = [
@@ -1735,7 +1885,6 @@ fn draw_taskbar_style_visual(
                 }
             }
         }
-        StyleTheme::Classic => {}
     }
 }
 
@@ -1776,6 +1925,10 @@ pub fn render_resource_flyout(
 
     let pad = s(14);
     let header_title = match style {
+        StyleTheme::Neon => "Neon Link",
+        StyleTheme::Spark => "Spark",
+        StyleTheme::Wave => "Wave Flow",
+        StyleTheme::Tile => "Tile Grid",
         StyleTheme::Rings => "System",
         StyleTheme::Gauge => "Performance",
         StyleTheme::Terminal => "$ netspeedbar --details",
@@ -1784,20 +1937,17 @@ pub fn render_resource_flyout(
         StyleTheme::StackedArea => "CPU usage",
         StyleTheme::LedMeter => "Levels",
         StyleTheme::Orbit => "Overview",
-        StyleTheme::Aurora => "Aurora Flow",
-        StyleTheme::Waveform => "Waveform",
-        StyleTheme::Hud => "HUD Telemetry",
         StyleTheme::Spectrum => "Spectrum",
-        StyleTheme::Pulse | StyleTheme::Bento | StyleTheme::Classic => "Resource Monitor",
+        StyleTheme::Pulse | StyleTheme::Classic => "Resource Monitor",
     };
     let header_sub = match style {
+        StyleTheme::Neon => "glow telemetry",
+        StyleTheme::Spark => "live strip",
+        StyleTheme::Wave => "sine flow",
+        StyleTheme::Tile => "up / down",
         StyleTheme::Rings => "Updated every 1 s",
         StyleTheme::StackedArea => "last 48 s",
         StyleTheme::LedMeter => "peak hold",
-        StyleTheme::Aurora => "flow state",
-        StyleTheme::Waveform => "scope trace",
-        StyleTheme::Hud => "target lock",
-        StyleTheme::Spectrum => "band analysis",
         _ => style.display_name(),
     };
 
@@ -1920,7 +2070,7 @@ pub fn render_resource_flyout(
             dsk_s,
             text_cmds,
         ),
-        StyleTheme::Bento => draw_flyout_bento(
+        StyleTheme::Neon => draw_flyout_neon(
             &mut canvas,
             body,
             dpi,
@@ -1928,7 +2078,38 @@ pub fn render_resource_flyout(
             units,
             snap,
             cpu_s,
+            ram_s,
             dn_s,
+            up_s,
+            dsk_s,
+            text_cmds,
+        ),
+        StyleTheme::Wave => draw_flyout_wave(
+            &mut canvas,
+            body,
+            dpi,
+            &pal,
+            units,
+            snap,
+            dn_s,
+            up_s,
+            cpu_s,
+            ram_s,
+            dsk_s,
+            text_cmds,
+        ),
+        StyleTheme::Tile => draw_flyout_tile(
+            &mut canvas,
+            body,
+            dpi,
+            &pal,
+            units,
+            snap,
+            cpu_s,
+            ram_s,
+            dn_s,
+            up_s,
+            dsk_s,
             text_cmds,
         ),
         StyleTheme::StackedArea => draw_flyout_stacked_area(
@@ -1968,24 +2149,21 @@ pub fn render_resource_flyout(
             dn_s,
             text_cmds,
         ),
-        StyleTheme::Pulse
-        | StyleTheme::Aurora
-        | StyleTheme::Waveform
-        | StyleTheme::Hud
-        | StyleTheme::Spectrum
-        | StyleTheme::Classic => draw_flyout_pulse(
-            &mut canvas,
-            body,
-            dpi,
-            &pal,
-            units,
-            snap,
-            cpu_s,
-            ram_s,
-            dn_s,
-            dsk_s,
-            text_cmds,
-        ),
+        StyleTheme::Spark | StyleTheme::Pulse | StyleTheme::Spectrum | StyleTheme::Classic => {
+            draw_flyout_pulse(
+                &mut canvas,
+                body,
+                dpi,
+                &pal,
+                units,
+                snap,
+                cpu_s,
+                ram_s,
+                dn_s,
+                dsk_s,
+                text_cmds,
+            );
+        }
     }
 
     draw_flyout_footer(&mut canvas, width, height, dpi, pad, &pal, view, text_cmds);
@@ -3022,8 +3200,10 @@ fn draw_flyout_heatmap(
     );
 }
 
+/// Neon flyout: NETWORK hero card with dual sparkline bands (down cyan / up violet),
+/// CPU+RAM readout strip, then MEMORY / DISK spark rows.
 #[allow(clippy::too_many_arguments)]
-fn draw_flyout_bento(
+fn draw_flyout_neon(
     canvas: &mut Canvas<'_>,
     body: RectPx,
     dpi: u32,
@@ -3031,209 +3211,30 @@ fn draw_flyout_bento(
     units: UnitMode,
     snap: &ResourceSnapshot,
     cpu_s: &[f32],
+    ram_s: &[f32],
     dn_s: &[f32],
+    up_s: &[f32],
+    dsk_s: &[f32],
     text: &mut TextCmdList,
 ) {
     let s = |dip: i32| scale_px(dip, dpi);
-    let gap = s(8);
-    let top_h = s(126);
-    let left_w = (body.width() * 60) / 100;
-
-    // Top-left: Big CPU bento tile
-    let cpu_card = RectPx {
+    let hero_h = s(128);
+    let hero = RectPx {
         left: body.left,
         top: body.top,
-        right: body.left + left_w,
-        bottom: body.top + top_h,
-    };
-    canvas.fill_rounded_rect(cpu_card, s(12) as f32, pal.card_bg);
-    canvas.stroke_rounded_rect(cpu_card, s(12) as f32, 1.0, pal.border);
-    text.push(
-        "CPU",
-        RectPx {
-            left: cpu_card.left + s(12),
-            top: cpu_card.top + s(8),
-            right: cpu_card.right - s(10),
-            bottom: cpu_card.top + s(22),
-        },
-        s(9),
-        true,
-        false,
-        TextAlign::Left,
-        pal.text_muted,
-    );
-    let cpu_p = format_pct(snap.cpu_pct);
-    text.push(
-        cpu_p.as_str(),
-        RectPx {
-            left: cpu_card.left + s(12),
-            top: cpu_card.top + s(20),
-            right: cpu_card.right - s(10),
-            bottom: cpu_card.top + s(54),
-        },
-        s(26),
-        true,
-        false,
-        TextAlign::Left,
-        pal.text_primary,
-    );
-    canvas.draw_sparkline(
-        RectPx {
-            left: cpu_card.left + s(10),
-            top: cpu_card.top + s(62),
-            right: cpu_card.right - s(10),
-            bottom: cpu_card.bottom - s(10),
-        },
-        cpu_s,
-        pal.load_color(snap.cpu_pct),
-        90,
-    );
-
-    // Top-right: Disk/RAM ring tile
-    let ring_card = RectPx {
-        left: cpu_card.right + gap,
-        top: body.top,
         right: body.right,
-        bottom: body.top + top_h,
+        bottom: body.top + hero_h,
     };
-    canvas.fill_rounded_rect(ring_card, s(12) as f32, pal.card_bg);
-    canvas.stroke_rounded_rect(ring_card, s(12) as f32, 1.0, pal.border);
-    text.push(
-        "DISK",
-        RectPx {
-            left: ring_card.left + s(10),
-            top: ring_card.top + s(8),
-            right: ring_card.right - s(10),
-            bottom: ring_card.top + s(22),
-        },
-        s(9),
-        true,
-        false,
-        TextAlign::Left,
-        pal.text_muted,
-    );
-    let rcx = (ring_card.left + ring_card.right) as f32 * 0.5;
-    let rcy = ring_card.top as f32 + s(64) as f32;
-    let rr = s(28) as f32;
-    canvas.draw_arc(rcx, rcy, rr, 6.0, 0.0, 360.0, pal.track_bg);
-    canvas.draw_arc(
-        rcx,
-        rcy,
-        rr,
-        6.0,
-        0.0,
-        (snap.disk.activity_pct / 100.0) * 360.0,
-        pal.load_color(snap.disk.activity_pct),
-    );
-    let dsk_p = format_pct(snap.disk.activity_pct);
-    text.push(
-        dsk_p.as_str(),
-        RectPx {
-            left: ring_card.left,
-            top: (rcy - s(10) as f32) as i32,
-            right: ring_card.right,
-            bottom: (rcy + s(12) as f32) as i32,
-        },
-        s(14),
-        true,
-        false,
-        TextAlign::Center,
-        pal.text_primary,
-    );
+    canvas.fill_rounded_rect(hero, s(12) as f32, pal.card_bg);
+    canvas.stroke_rounded_rect(hero, s(12) as f32, 1.0, pal.border);
 
-    // Middle row: Memory card (left) + Network Ubuntu-orange card (right)
-    let mid_top = cpu_card.bottom + gap;
-    let mid_h = s(92);
-    let half_w = (body.width() - gap) / 2;
-
-    let mem_card = RectPx {
-        left: body.left,
-        top: mid_top,
-        right: body.left + half_w,
-        bottom: mid_top + mid_h,
-    };
-    canvas.fill_rounded_rect(mem_card, s(12) as f32, pal.card_bg);
-    canvas.stroke_rounded_rect(mem_card, s(12) as f32, 1.0, pal.border);
     text.push(
-        "MEMORY",
+        "NETWORK THROUGHPUT",
         RectPx {
-            left: mem_card.left + s(10),
-            top: mem_card.top + s(8),
-            right: mem_card.right - s(10),
-            bottom: mem_card.top + s(22),
-        },
-        s(9),
-        true,
-        false,
-        TextAlign::Left,
-        pal.text_muted,
-    );
-    let ram_p = format_pct(snap.memory.used_pct);
-    text.push(
-        ram_p.as_str(),
-        RectPx {
-            left: mem_card.left + s(10),
-            top: mem_card.top + s(22),
-            right: mem_card.right - s(10),
-            bottom: mem_card.top + s(48),
-        },
-        s(20),
-        true,
-        false,
-        TextAlign::Left,
-        pal.text_primary,
-    );
-    let mtrack = RectPx {
-        left: mem_card.left + s(10),
-        top: mem_card.top + s(56),
-        right: mem_card.right - s(10),
-        bottom: mem_card.top + s(63),
-    };
-    canvas.fill_rounded_rect(mtrack, 3.5, pal.track_bg);
-    let mfw = ((mtrack.width() as f32 * (snap.memory.used_pct / 100.0).clamp(0.05, 1.0)).round()
-        as i32)
-        .max(5);
-    canvas.fill_rounded_rect(
-        RectPx {
-            left: mtrack.left,
-            top: mtrack.top,
-            right: (mtrack.left + mfw).min(mtrack.right),
-            bottom: mtrack.bottom,
-        },
-        3.5,
-        pal.load_color(snap.memory.used_pct),
-    );
-    let ram_gb = format_gb_pair(snap.memory.used_bytes, snap.memory.total_bytes);
-    text.push(
-        ram_gb.as_str(),
-        RectPx {
-            left: mem_card.left + s(10),
-            top: mem_card.top + s(68),
-            right: mem_card.right - s(10),
-            bottom: mem_card.bottom - s(4),
-        },
-        s(9),
-        false,
-        false,
-        TextAlign::Left,
-        pal.text_muted,
-    );
-
-    let net_card = RectPx {
-        left: mem_card.right + gap,
-        top: mid_top,
-        right: body.right,
-        bottom: mid_top + mid_h,
-    };
-    canvas.fill_rounded_rect(net_card, s(12) as f32, pal.card_bg);
-    canvas.stroke_rounded_rect(net_card, s(12) as f32, 1.0, pal.border);
-    text.push(
-        "NETWORK",
-        RectPx {
-            left: net_card.left + s(10),
-            top: net_card.top + s(8),
-            right: net_card.right - s(10),
-            bottom: net_card.top + s(22),
+            left: hero.left + s(12),
+            top: hero.top + s(8),
+            right: hero.right - s(10),
+            bottom: hero.top + s(22),
         },
         s(9),
         true,
@@ -3246,71 +3247,458 @@ fn draw_flyout_bento(
     text.push(
         dn.as_str(),
         RectPx {
-            left: net_card.left + s(10),
-            top: net_card.top + s(22),
-            right: net_card.right - s(8),
-            bottom: net_card.top + s(40),
+            left: hero.left + s(12),
+            top: hero.top + s(22),
+            right: hero.left + (hero.width() / 2) - s(6),
+            bottom: hero.top + s(46),
         },
-        s(13),
+        s(17),
+        true,
+        false,
+        TextAlign::Left,
+        pal.accent_primary,
+    );
+    text.push(
+        up.as_str(),
+        RectPx {
+            left: hero.left + (hero.width() / 2) + s(6),
+            top: hero.top + s(22),
+            right: hero.right - s(12),
+            bottom: hero.top + s(46),
+        },
+        s(17),
+        true,
+        false,
+        TextAlign::Right,
+        pal.accent_secondary,
+    );
+
+    // Dual sparkline bands: download (cyan) top, upload (violet) bottom.
+    let chart = RectPx {
+        left: hero.left + s(10),
+        top: hero.top + s(52),
+        right: hero.right - s(10),
+        bottom: hero.bottom - s(10),
+    };
+    let mid_y = i32::midpoint(chart.top, chart.bottom);
+    canvas.draw_sparkline(
+        RectPx {
+            left: chart.left,
+            top: chart.top,
+            right: chart.right,
+            bottom: mid_y,
+        },
+        dn_s,
+        pal.accent_primary,
+        95,
+    );
+    canvas.draw_sparkline(
+        RectPx {
+            left: chart.left,
+            top: mid_y,
+            right: chart.right,
+            bottom: chart.bottom,
+        },
+        up_s,
+        pal.accent_secondary,
+        95,
+    );
+
+    // Compact CPU / RAM readout strip under the hero.
+    let strip_top = hero.bottom + s(8);
+    let strip = RectPx {
+        left: body.left,
+        top: strip_top,
+        right: body.right,
+        bottom: strip_top + s(30),
+    };
+    canvas.fill_rounded_rect(strip, s(8) as f32, pal.card_bg);
+    canvas.stroke_rounded_rect(strip, s(8) as f32, 1.0, pal.border);
+    let cpu_lbl = format_pct(snap.cpu_pct);
+    let ram_lbl = format_pct(snap.memory.used_pct);
+    let dsk_lbl = format_pct(snap.disk.activity_pct);
+    let mut res_line = StackStr::<48>::empty();
+    res_line.push_bytes(b"CPU ");
+    res_line.push_bytes(cpu_lbl.as_str().as_bytes());
+    res_line.push_bytes(b"   RAM ");
+    res_line.push_bytes(ram_lbl.as_str().as_bytes());
+    res_line.push_bytes(b"   DISK ");
+    res_line.push_bytes(dsk_lbl.as_str().as_bytes());
+    text.push(
+        res_line.as_str(),
+        RectPx {
+            left: strip.left + s(10),
+            top: strip.top,
+            right: strip.right - s(10),
+            bottom: strip.bottom,
+        },
+        s(11),
         true,
         false,
         TextAlign::Left,
         pal.text_primary,
     );
+
+    // Trend rows for CPU / MEMORY / DISK.
+    let rows_top = strip.bottom + s(8);
+    let row_gap = s(8);
+    let row_h = ((body.bottom - rows_top - row_gap * 2) / 3).max(s(46));
+    let ram_sub = format_gb_pair(snap.memory.used_bytes, snap.memory.total_bytes);
+    let ram_val = format_pct(snap.memory.used_pct);
+    draw_spark_row(
+        canvas,
+        RectPx {
+            left: body.left,
+            top: rows_top,
+            right: body.right,
+            bottom: rows_top + row_h,
+        },
+        dpi,
+        pal,
+        "CPU",
+        cpu_lbl.as_str(),
+        "processor",
+        cpu_s,
+        pal.load_color(snap.cpu_pct),
+        text,
+    );
+    draw_spark_row(
+        canvas,
+        RectPx {
+            left: body.left,
+            top: rows_top + row_h + row_gap,
+            right: body.right,
+            bottom: rows_top + row_h * 2 + row_gap,
+        },
+        dpi,
+        pal,
+        "MEMORY",
+        ram_val.as_str(),
+        ram_sub.as_str(),
+        ram_s,
+        pal.load_color(snap.memory.used_pct),
+        text,
+    );
+    let dsk_sub = format_gb_pair(snap.disk.volume_used_bytes, snap.disk.volume_total_bytes);
+    draw_spark_row(
+        canvas,
+        RectPx {
+            left: body.left,
+            top: rows_top + (row_h + row_gap) * 2,
+            right: body.right,
+            bottom: body.bottom,
+        },
+        dpi,
+        pal,
+        "DISK",
+        dsk_lbl.as_str(),
+        dsk_sub.as_str(),
+        dsk_s,
+        pal.load_color(snap.disk.activity_pct),
+        text,
+    );
+}
+
+/// Wave flyout: large dual sine-ribbon flow canvas (download over upload) with
+/// live speed readouts, then CPU / MEMORY / DISK spark rows.
+#[allow(clippy::too_many_arguments)]
+fn draw_flyout_wave(
+    canvas: &mut Canvas<'_>,
+    body: RectPx,
+    dpi: u32,
+    pal: &ThemePalette,
+    units: UnitMode,
+    snap: &ResourceSnapshot,
+    dn_s: &[f32],
+    up_s: &[f32],
+    cpu_s: &[f32],
+    ram_s: &[f32],
+    dsk_s: &[f32],
+    text: &mut TextCmdList,
+) {
+    let s = |dip: i32| scale_px(dip, dpi);
+    let hero_h = s(150);
+    let hero = RectPx {
+        left: body.left,
+        top: body.top,
+        right: body.right,
+        bottom: body.top + hero_h,
+    };
+    canvas.fill_rounded_rect(hero, s(12) as f32, pal.card_bg);
+    canvas.stroke_rounded_rect(hero, s(12) as f32, 1.0, pal.border);
+
+    let dn = format_arrow_speed("↓", snap.net_down_bps, units);
+    let up = format_arrow_speed("↑", snap.net_up_bps, units);
+    let dn_n = dn_s.last().copied().unwrap_or(0.0);
+    let up_n = up_s.last().copied().unwrap_or(0.0);
+    text.push(
+        dn.as_str(),
+        RectPx {
+            left: hero.left + s(12),
+            top: hero.top + s(8),
+            right: hero.left + (hero.width() / 2) - s(6),
+            bottom: hero.top + s(34),
+        },
+        s(16),
+        true,
+        false,
+        TextAlign::Left,
+        pal.accent_primary,
+    );
     text.push(
         up.as_str(),
         RectPx {
-            left: net_card.left + s(10),
-            top: net_card.top + s(40),
-            right: net_card.right - s(8),
-            bottom: net_card.top + s(54),
+            left: hero.left + (hero.width() / 2) + s(6),
+            top: hero.top + s(8),
+            right: hero.right - s(12),
+            bottom: hero.top + s(34),
         },
-        s(10),
+        s(16),
+        true,
         false,
-        false,
-        TextAlign::Left,
-        pal.text_muted,
-    );
-    canvas.draw_sparkline(
-        RectPx {
-            left: net_card.left + s(8),
-            top: net_card.top + s(58),
-            right: net_card.right - s(8),
-            bottom: net_card.bottom - s(8),
-        },
-        dn_s,
-        pal.accent_secondary, // Ubuntu orange!
-        95,
+        TextAlign::Right,
+        pal.accent_secondary,
     );
 
-    // Bottom row: 3 small white bento tiles
-    let bot_top = mem_card.bottom + gap;
-    let bw = (body.width() - gap * 2) / 3;
-    let vol_p = format_pct(snap.disk.volume_used_pct);
-    let tot_in = format_total_bytes(snap.net_total_in_bytes);
-    let tot_out = format_total_bytes(snap.net_total_out_bytes);
-    let pills = [
-        ("VOL C:", vol_p.as_str()),
-        ("IN TOT", tot_in.as_str()),
-        ("OUT TOT", tot_out.as_str()),
+    // Fluid dual sine ribbons driven by live throughput norms.
+    let wave = RectPx {
+        left: hero.left + s(10),
+        top: hero.top + s(40),
+        right: hero.right - s(10),
+        bottom: hero.bottom - s(10),
+    };
+    let mid_y = i32::midpoint(wave.top, wave.bottom);
+    canvas.draw_sine_ribbon(
+        RectPx {
+            left: wave.left,
+            top: wave.top,
+            right: wave.right,
+            bottom: mid_y,
+        },
+        2.2,
+        0.0,
+        0.35 + 0.65 * dn_n,
+        pal.accent_primary,
+        90,
+    );
+    canvas.draw_sine_ribbon(
+        RectPx {
+            left: wave.left,
+            top: mid_y,
+            right: wave.right,
+            bottom: wave.bottom,
+        },
+        2.2,
+        PI,
+        0.35 + 0.65 * up_n,
+        pal.accent_secondary,
+        90,
+    );
+
+    let rows_top = hero.bottom + s(10);
+    let row_gap = s(8);
+    let row_h = ((body.bottom - rows_top - row_gap * 2) / 3).max(s(46));
+    let cpu_lbl = format_pct(snap.cpu_pct);
+    let ram_lbl = format_pct(snap.memory.used_pct);
+    let dsk_lbl = format_pct(snap.disk.activity_pct);
+    let ram_sub = format_gb_pair(snap.memory.used_bytes, snap.memory.total_bytes);
+    let dsk_sub = format_gb_pair(snap.disk.volume_used_bytes, snap.disk.volume_total_bytes);
+
+    let rows = [
+        (
+            "CPU",
+            cpu_lbl.as_str(),
+            "processor",
+            cpu_s,
+            pal.load_color(snap.cpu_pct),
+        ),
+        (
+            "MEMORY",
+            ram_lbl.as_str(),
+            ram_sub.as_str(),
+            ram_s,
+            pal.load_color(snap.memory.used_pct),
+        ),
+        (
+            "DISK",
+            dsk_lbl.as_str(),
+            dsk_sub.as_str(),
+            dsk_s,
+            pal.load_color(snap.disk.activity_pct),
+        ),
     ];
-    for (i, (lbl, val)) in pills.iter().enumerate() {
-        let x = body.left + i as i32 * (bw + gap);
-        let r = RectPx {
+    for (i, (lbl, val, sub, ser, col)) in rows.iter().enumerate() {
+        draw_spark_row(
+            canvas,
+            RectPx {
+                left: body.left,
+                top: rows_top + i as i32 * (row_h + row_gap),
+                right: body.right,
+                bottom: rows_top + i as i32 * (row_h + row_gap) + row_h,
+            },
+            dpi,
+            pal,
+            lbl,
+            val,
+            sub,
+            ser,
+            *col,
+            text,
+        );
+    }
+}
+
+/// Tile flyout: two large direction tiles (UPLOAD / DOWNLOAD) with live speeds,
+/// sparkline trends and fill levels, plus a CPU / MEMORY / DISK mini-tile row.
+#[allow(clippy::too_many_arguments)]
+fn draw_flyout_tile(
+    canvas: &mut Canvas<'_>,
+    body: RectPx,
+    dpi: u32,
+    pal: &ThemePalette,
+    units: UnitMode,
+    snap: &ResourceSnapshot,
+    cpu_s: &[f32],
+    ram_s: &[f32],
+    dn_s: &[f32],
+    up_s: &[f32],
+    dsk_s: &[f32],
+    text: &mut TextCmdList,
+) {
+    let s = |dip: i32| scale_px(dip, dpi);
+    let gap = s(8);
+    let tile_h = s(132);
+    let tile_w = (body.width() - gap) / 2;
+    let dn = format_arrow_speed("↓", snap.net_down_bps, units);
+    let up = format_arrow_speed("↑", snap.net_up_bps, units);
+
+    // UPLOAD tile (left) + DOWNLOAD tile (right).
+    let dirs = [
+        (
+            "UPLOAD",
+            up.as_str(),
+            up_s,
+            pal.accent_secondary,
+            snap.net_up_bps,
+        ),
+        (
+            "DOWNLOAD",
+            dn.as_str(),
+            dn_s,
+            pal.accent_primary,
+            snap.net_down_bps,
+        ),
+    ];
+    for (i, (lbl, speed, ser, accent, bps)) in dirs.iter().enumerate() {
+        let x = body.left + i as i32 * (tile_w + gap);
+        let tile = RectPx {
             left: x,
-            top: bot_top,
-            right: (x + bw).min(body.right),
-            bottom: body.bottom,
+            top: body.top,
+            right: (x + tile_w).min(body.right),
+            bottom: body.top + tile_h,
         };
-        canvas.fill_rounded_rect(r, s(10) as f32, pal.card_bg);
-        canvas.stroke_rounded_rect(r, s(10) as f32, 1.0, pal.border);
+        canvas.fill_rounded_rect(tile, s(12) as f32, pal.card_bg);
+        canvas.stroke_rounded_rect(tile, s(12) as f32, 1.2, *accent);
         text.push(
             lbl,
             RectPx {
-                left: r.left + s(10),
-                top: r.top + s(10),
-                right: r.right - s(8),
-                bottom: r.top + s(24),
+                left: tile.left + s(10),
+                top: tile.top + s(8),
+                right: tile.right - s(8),
+                bottom: tile.top + s(22),
+            },
+            s(9),
+            true,
+            false,
+            TextAlign::Left,
+            pal.text_muted,
+        );
+        text.push(
+            speed,
+            RectPx {
+                left: tile.left + s(10),
+                top: tile.top + s(24),
+                right: tile.right - s(8),
+                bottom: tile.top + s(52),
+            },
+            s(16),
+            true,
+            false,
+            TextAlign::Left,
+            *accent,
+        );
+        // Fill level strip: normalized vs session-style floor of 100 MB/s down / 10 MB/s up.
+        let floor = if *bps >= 10_000_000.0 {
+            100_000_000.0
+        } else {
+            10_000_000.0
+        };
+        let frac = (*bps / floor).clamp(0.02, 1.0) as f32;
+        let track = RectPx {
+            left: tile.left + s(10),
+            top: tile.top + s(60),
+            right: tile.right - s(10),
+            bottom: tile.top + s(67),
+        };
+        canvas.fill_rounded_rect(track, 3.5, pal.track_bg);
+        let fw = ((track.width() as f32 * frac).round() as i32).max(4);
+        canvas.fill_rounded_rect(
+            RectPx {
+                left: track.left,
+                top: track.top,
+                right: (track.left + fw).min(track.right),
+                bottom: track.bottom,
+            },
+            3.5,
+            *accent,
+        );
+        canvas.draw_sparkline(
+            RectPx {
+                left: tile.left + s(8),
+                top: tile.top + s(76),
+                right: tile.right - s(8),
+                bottom: tile.bottom - s(10),
+            },
+            ser,
+            *accent,
+            90,
+        );
+    }
+
+    // Mini resource tiles: CPU / MEMORY / DISK.
+    let mini_top = body.top + tile_h + gap;
+    let mini_gap = s(8);
+    let mini_w = (body.width() - mini_gap * 2) / 3;
+    let cpu_p = format_pct(snap.cpu_pct);
+    let ram_p = format_pct(snap.memory.used_pct);
+    let dsk_p = format_pct(snap.disk.activity_pct);
+    let minis = [
+        ("CPU", cpu_p.as_str(), cpu_s, pal.load_color(snap.cpu_pct)),
+        ("MEMORY", ram_p.as_str(), ram_s, pal.accent_quaternary),
+        (
+            "DISK",
+            dsk_p.as_str(),
+            dsk_s,
+            pal.load_color(snap.disk.activity_pct),
+        ),
+    ];
+    for (i, (lbl, val, ser, col)) in minis.iter().enumerate() {
+        let x = body.left + i as i32 * (mini_w + mini_gap);
+        let tile = RectPx {
+            left: x,
+            top: mini_top,
+            right: (x + mini_w).min(body.right),
+            bottom: body.bottom,
+        };
+        canvas.fill_rounded_rect(tile, s(10) as f32, pal.card_bg);
+        canvas.stroke_rounded_rect(tile, s(10) as f32, 1.0, pal.border);
+        text.push(
+            lbl,
+            RectPx {
+                left: tile.left + s(8),
+                top: tile.top + s(6),
+                right: tile.right - s(6),
+                bottom: tile.top + s(20),
             },
             s(9),
             true,
@@ -3321,16 +3709,27 @@ fn draw_flyout_bento(
         text.push(
             val,
             RectPx {
-                left: r.left + s(10),
-                top: r.top + s(28),
-                right: r.right - s(8),
-                bottom: r.bottom - s(8),
+                left: tile.left + s(8),
+                top: tile.top + s(20),
+                right: tile.right - s(6),
+                bottom: tile.top + s(46),
             },
-            s(14),
+            s(15),
             true,
             false,
             TextAlign::Left,
             pal.text_primary,
+        );
+        canvas.draw_sparkline(
+            RectPx {
+                left: tile.left + s(6),
+                top: tile.top + s(52),
+                right: tile.right - s(6),
+                bottom: tile.bottom - s(8),
+            },
+            ser,
+            *col,
+            85,
         );
     }
 }

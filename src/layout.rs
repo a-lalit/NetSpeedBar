@@ -24,6 +24,98 @@ impl RectPx {
     }
 }
 
+/// User-selectable position of the speed widget relative to the taskbar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TaskbarAnchor {
+    /// Immediately to the left of `TrayNotifyWnd` (current v2.1 behavior).
+    #[default]
+    NearTray,
+    /// Far left edge of the taskbar, next to the Start/Search/Widgets cluster.
+    TaskbarLeft,
+    /// Geometric center of the taskbar free area (between left edge and tray).
+    TaskbarCenter,
+    /// Far right edge of the taskbar, before the Show Desktop sliver.
+    TaskbarRight,
+    /// Bottom end of a vertical (sidebar) taskbar.
+    TaskbarBottom,
+    /// Top end of a vertical (sidebar) taskbar.
+    TaskbarTop,
+    /// Floats on the desktop just off the taskbar edge, centered on the monitor.
+    FloatingDesktop,
+}
+
+impl TaskbarAnchor {
+    pub const ALL: [TaskbarAnchor; 7] = [
+        TaskbarAnchor::NearTray,
+        TaskbarAnchor::TaskbarLeft,
+        TaskbarAnchor::TaskbarCenter,
+        TaskbarAnchor::TaskbarRight,
+        TaskbarAnchor::TaskbarBottom,
+        TaskbarAnchor::TaskbarTop,
+        TaskbarAnchor::FloatingDesktop,
+    ];
+
+    /// Stable TOML/menu key for this anchor.
+    pub const fn as_key(self) -> &'static str {
+        match self {
+            TaskbarAnchor::NearTray => "near_tray",
+            TaskbarAnchor::TaskbarLeft => "left",
+            TaskbarAnchor::TaskbarCenter => "center",
+            TaskbarAnchor::TaskbarRight => "right",
+            TaskbarAnchor::TaskbarBottom => "bottom",
+            TaskbarAnchor::TaskbarTop => "top",
+            TaskbarAnchor::FloatingDesktop => "floating",
+        }
+    }
+
+    /// Parses a config/menu key. Accepts canonical keys plus `taskbar_*` and
+    /// `floating_desktop` aliases, case-insensitively. Returns `None` on unknown input.
+    pub fn from_key(key: &str) -> Option<Self> {
+        let k = key.trim();
+        for anchor in Self::ALL {
+            if k.eq_ignore_ascii_case(anchor.as_key()) {
+                return Some(anchor);
+            }
+        }
+        if k.eq_ignore_ascii_case("taskbar_left") {
+            return Some(TaskbarAnchor::TaskbarLeft);
+        }
+        if k.eq_ignore_ascii_case("taskbar_center") {
+            return Some(TaskbarAnchor::TaskbarCenter);
+        }
+        if k.eq_ignore_ascii_case("taskbar_right") {
+            return Some(TaskbarAnchor::TaskbarRight);
+        }
+        if k.eq_ignore_ascii_case("taskbar_bottom") {
+            return Some(TaskbarAnchor::TaskbarBottom);
+        }
+        if k.eq_ignore_ascii_case("taskbar_top") {
+            return Some(TaskbarAnchor::TaskbarTop);
+        }
+        if k.eq_ignore_ascii_case("floating_desktop") {
+            return Some(TaskbarAnchor::FloatingDesktop);
+        }
+        if k.eq_ignore_ascii_case("tray") || k.eq_ignore_ascii_case("taskbar") {
+            return Some(TaskbarAnchor::NearTray);
+        }
+        None
+    }
+
+    /// Human-readable label for menus and tooltips.
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            TaskbarAnchor::NearTray => "Near Tray (default)",
+            TaskbarAnchor::TaskbarLeft => "Taskbar Left",
+            TaskbarAnchor::TaskbarCenter => "Taskbar Center",
+            TaskbarAnchor::TaskbarRight => "Taskbar Right",
+            TaskbarAnchor::TaskbarBottom => "Taskbar Bottom",
+            TaskbarAnchor::TaskbarTop => "Taskbar Top",
+            TaskbarAnchor::FloatingDesktop => "Floating Desktop",
+        }
+    }
+}
+
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlacementInput {
     pub taskbar: RectPx,
@@ -35,6 +127,32 @@ pub struct PlacementInput {
     pub offset_dip: i32,
     pub auto_hide: bool,
     pub fullscreen_active: bool,
+}
+
+/// Extended placement input for the v2.2 [`TaskbarAnchor`] engine.
+///
+/// `taskbar_icons` is the bounding rect of the task icon cluster
+/// (`TaskListThumbnailWnd` / `MSTaskListWClass`) and may be `None` when the
+/// shell does not expose it. `taskbar_icons_centered` mirrors the Explorer
+/// `TaskbarAl` registry value (1 = centered icons) and is informational only:
+/// `NearTray` always hugs `tray.left` regardless of alignment, and
+/// `TaskbarLeft` always anchors at `taskbar.left + offset`. `show_desktop_sliver`
+/// reserves a few px at the far end of the bar for the Show Desktop strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlacementInputV2 {
+    pub taskbar: RectPx,
+    pub tray: Option<RectPx>,
+    pub taskbar_icons: Option<RectPx>,
+    pub monitor: RectPx,
+    pub dpi: u32,
+    pub widget_width: i32,
+    pub widget_height: i32,
+    pub offset_dip: i32,
+    pub auto_hide: bool,
+    pub fullscreen_active: bool,
+    pub anchor: TaskbarAnchor,
+    pub taskbar_icons_centered: bool,
+    pub show_desktop_sliver: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,7 +216,150 @@ pub fn compute_layout_metrics(
     }
 }
 
+/// v2.1-compatible wrapper: always anchors `NearTray` with no icon-cluster or
+/// sliver information. Kept for `tests/regression.rs` and any legacy callers.
+#[allow(dead_code)]
 pub fn compute_taskbar_placement(input: PlacementInput) -> PlacementResult {
+    compute_taskbar_placement_v2(PlacementInputV2 {
+        taskbar: input.taskbar,
+        tray: input.tray,
+        taskbar_icons: None,
+        monitor: input.monitor,
+        dpi: input.dpi,
+        widget_width: input.widget_width,
+        widget_height: input.widget_height,
+        offset_dip: input.offset_dip,
+        auto_hide: input.auto_hide,
+        fullscreen_active: input.fullscreen_active,
+        anchor: TaskbarAnchor::NearTray,
+        taskbar_icons_centered: false,
+        show_desktop_sliver: false,
+    })
+}
+
+/// Maps an anchor to the one meaningful along a given taskbar orientation.
+///
+/// `Left`/`Right` only make sense on a horizontal bar and `Top`/`Bottom` only
+/// on a vertical one. Cross-orientation edge anchors are rotated onto the bar's
+/// long axis the way the corresponding screen edge maps when the bar is turned
+/// sideways: on a horizontal bar `Top` -> `TaskbarLeft` and `Bottom` ->
+/// `TaskbarRight`; on a vertical bar `Left` -> `TaskbarTop` and
+/// `Right` -> `TaskbarBottom`. `NearTray`, `TaskbarCenter` and
+/// `FloatingDesktop` are orientation-agnostic.
+const fn normalize_anchor(anchor: TaskbarAnchor, is_horizontal: bool) -> TaskbarAnchor {
+    match (anchor, is_horizontal) {
+        (TaskbarAnchor::TaskbarTop, true) => TaskbarAnchor::TaskbarLeft,
+        (TaskbarAnchor::TaskbarBottom, true) => TaskbarAnchor::TaskbarRight,
+        (TaskbarAnchor::TaskbarLeft, false) => TaskbarAnchor::TaskbarTop,
+        (TaskbarAnchor::TaskbarRight, false) => TaskbarAnchor::TaskbarBottom,
+        _ => anchor,
+    }
+}
+
+/// Right/bottom edge (exclusive) that `NearTray` anchors against when the tray
+/// window is missing: right of the task icon cluster when it hugs the left/top
+/// end of the bar, otherwise the historical ~180 DIP reserve from the far edge.
+fn near_tray_fallback_edge(input: &PlacementInputV2, is_horizontal: bool, dpi: i32) -> i32 {
+    if let Some(icons) = input.taskbar_icons
+        && !input.taskbar_icons_centered
+        && icons.width() > 0
+        && icons.height() > 0
+    {
+        let hugs_start = if is_horizontal {
+            icons.left <= input.taskbar.left + input.taskbar.width() / 4
+        } else {
+            icons.top <= input.taskbar.top + input.taskbar.height() / 4
+        };
+        if hugs_start {
+            return if is_horizontal {
+                icons.right + 4
+            } else {
+                icons.bottom + 4
+            };
+        }
+    }
+    if is_horizontal {
+        input.taskbar.right - (180 * dpi + 48) / 96
+    } else {
+        input.taskbar.bottom - (180 * dpi + 48) / 96
+    }
+}
+
+/// Clamps `value` into `[lo, hi]`, tolerating an inverted range (widget larger
+/// than the taskbar) by pinning to `lo`.
+fn clamp_axis(value: i32, lo: i32, hi: i32) -> i32 {
+    value.clamp(lo, hi.max(lo))
+}
+
+/// Computes the screen-space origin for [`TaskbarAnchor::FloatingDesktop`]: the
+/// widget floats just off the taskbar edge, centered on the monitor along the
+/// free axis, and is clamped inside the monitor bounds.
+const FLOAT_EDGE_MARGIN: i32 = 4;
+
+fn compute_floating_placement(input: &PlacementInputV2, gap_px: i32) -> PlacementResult {
+    let is_horizontal = input.taskbar.width() >= input.taskbar.height();
+    let w = input.widget_width;
+    let h = input.widget_height;
+
+    let (x, y) = if is_horizontal {
+        // Taskbar hugs top or bottom of the monitor: float above/below it.
+        // `near_bottom` is true when the bar's bottom edge is closer to the
+        // monitor bottom than its top edge is to the monitor top.
+        let near_bottom =
+            input.monitor.bottom - input.taskbar.bottom < input.taskbar.top - input.monitor.top;
+        let y = if near_bottom {
+            input.taskbar.top - gap_px - h
+        } else {
+            input.taskbar.bottom + gap_px
+        };
+        let x = input.monitor.left + (input.monitor.width() - w) / 2;
+        (x, y)
+    } else {
+        // Vertical sidebar: float to its right (left edge) or left (right edge).
+        let near_right =
+            input.monitor.right - input.taskbar.right < input.taskbar.left - input.monitor.left;
+        let x = if near_right {
+            input.taskbar.left - gap_px - w
+        } else {
+            input.taskbar.right + gap_px
+        };
+        let y = input.monitor.top + (input.monitor.height() - h) / 2;
+        (x, y)
+    };
+
+    let x = clamp_axis(
+        x,
+        input.monitor.left + FLOAT_EDGE_MARGIN,
+        input.monitor.right - w - FLOAT_EDGE_MARGIN,
+    );
+    let y = clamp_axis(
+        y,
+        input.monitor.top + FLOAT_EDGE_MARGIN,
+        input.monitor.bottom - h - FLOAT_EDGE_MARGIN,
+    );
+    PlacementResult {
+        x,
+        y,
+        visible: true,
+    }
+}
+
+/// v2.2 placement engine supporting all [`TaskbarAnchor`] positions.
+///
+/// Geometry rules (all coordinates in physical pixels):
+/// - Horizontal bar: `NearTray` anchors left of `tray.left - offset` (or the
+///   icon-cluster/reserve fallback when the tray is missing); `TaskbarLeft` at
+///   `taskbar.left + offset`; `TaskbarCenter` centers the widget inside the free
+///   area `[taskbar.left, tray.left)` (or the full bar without a tray);
+///   `TaskbarRight` at `taskbar.right - offset - widget_width - sliver`.
+/// - Vertical bar: `NearTray` above `tray.top - offset`; `TaskbarTop` at
+///   `taskbar.top + offset`; `TaskbarBottom` at
+///   `taskbar.bottom - offset - widget_height - sliver`; `TaskbarCenter`
+///   vertically centered in the free area above the tray.
+/// - `FloatingDesktop` floats off the taskbar edge, centered on the monitor.
+/// - Cross-orientation edge anchors are normalized by `normalize_anchor`.
+/// - The result is always clamped inside the taskbar (or monitor for floating).
+pub fn compute_taskbar_placement_v2(input: PlacementInputV2) -> PlacementResult {
     if input.fullscreen_active
         || input.taskbar.width() <= 0
         || input.taskbar.height() <= 0
@@ -128,35 +389,95 @@ pub fn compute_taskbar_placement(input: PlacementInput) -> PlacementResult {
 
     let dpi = input.dpi.max(96) as i32;
     let offset_px = (input.offset_dip * dpi + 48) / 96;
+    let gap_px = (8 * dpi + 48) / 96;
+    let sliver_px = if input.show_desktop_sliver {
+        (8 * dpi + 48) / 96
+    } else {
+        0
+    };
     let is_horizontal = input.taskbar.width() >= input.taskbar.height();
 
-    if is_horizontal {
-        let fallback_right = input.taskbar.right - (180 * dpi + 48) / 96;
-        let anchor_right = input
+    if input.anchor == TaskbarAnchor::FloatingDesktop {
+        return compute_floating_placement(&input, gap_px);
+    }
+
+    let anchor = normalize_anchor(input.anchor, is_horizontal);
+    let (x, y) = if is_horizontal {
+        // Valid tray must sit strictly inside the bar's left/right extent.
+        let tray_left = input
             .tray
             .filter(|t| t.width() > 0 && t.left > input.taskbar.left)
-            .map_or(fallback_right, |t| t.left);
-
-        let x = (anchor_right - offset_px - input.widget_width).max(input.taskbar.left + 4);
-        let y = input.taskbar.top + ((input.taskbar.height() - input.widget_height) / 2);
-        PlacementResult {
-            x,
-            y,
-            visible: true,
-        }
+            .map(|t| t.left);
+        let free_right = tray_left.unwrap_or(input.taskbar.right);
+        let fallback_edge = near_tray_fallback_edge(&input, true, dpi);
+        let x = match anchor {
+            TaskbarAnchor::NearTray => {
+                let edge = tray_left.unwrap_or(fallback_edge);
+                edge - offset_px - input.widget_width
+            }
+            // TaskbarLeft is the reachable left-edge anchor; TaskbarTop/Bottom
+            // were normalized away above and FloatingDesktop returned early.
+            TaskbarAnchor::TaskbarLeft
+            | TaskbarAnchor::TaskbarTop
+            | TaskbarAnchor::TaskbarBottom
+            | TaskbarAnchor::FloatingDesktop => input.taskbar.left + offset_px,
+            TaskbarAnchor::TaskbarCenter => {
+                input.taskbar.left + (free_right - input.taskbar.left - input.widget_width) / 2
+            }
+            TaskbarAnchor::TaskbarRight => {
+                input.taskbar.right - offset_px - input.widget_width - sliver_px
+            }
+        };
+        let y = input.taskbar.top + (input.taskbar.height() - input.widget_height) / 2;
+        (x, y)
     } else {
-        let anchor_bottom = input
+        let tray_top = input
             .tray
             .filter(|t| t.height() > 0 && t.top > input.taskbar.top)
-            .map_or(input.taskbar.bottom - (180 * dpi + 48) / 96, |t| t.top);
+            .map(|t| t.top);
+        let fallback_edge = near_tray_fallback_edge(&input, false, dpi);
+        let y = match anchor {
+            TaskbarAnchor::NearTray => {
+                let edge = tray_top.unwrap_or(fallback_edge);
+                edge - offset_px - input.widget_height
+            }
+            // TaskbarTop is the reachable top-edge anchor; TaskbarLeft/Right
+            // were normalized away above and FloatingDesktop returned early.
+            TaskbarAnchor::TaskbarTop
+            | TaskbarAnchor::TaskbarLeft
+            | TaskbarAnchor::TaskbarRight
+            | TaskbarAnchor::FloatingDesktop => input.taskbar.top + offset_px,
+            TaskbarAnchor::TaskbarCenter => {
+                input.taskbar.top
+                    + (tray_top.unwrap_or(input.taskbar.bottom)
+                        - input.taskbar.top
+                        - input.widget_height)
+                        / 2
+            }
+            TaskbarAnchor::TaskbarBottom => {
+                input.taskbar.bottom - offset_px - input.widget_height - sliver_px
+            }
+        };
+        let x = input.taskbar.left + (input.taskbar.width() - input.widget_width) / 2;
+        (x, y)
+    };
 
-        let x = input.taskbar.left + ((input.taskbar.width() - input.widget_width) / 2);
-        let y = (anchor_bottom - offset_px - input.widget_height).max(input.taskbar.top + 4);
-        PlacementResult {
-            x,
-            y,
-            visible: true,
-        }
+    // Clamp strictly inside the taskbar bounds; pin to the start edge when the
+    // widget is larger than the bar so the result stays deterministic.
+    let x = clamp_axis(
+        x,
+        input.taskbar.left + 2,
+        input.taskbar.right - input.widget_width - 2,
+    );
+    let y = clamp_axis(
+        y,
+        input.taskbar.top + 2,
+        input.taskbar.bottom - input.widget_height - 2,
+    );
+    PlacementResult {
+        x,
+        y,
+        visible: true,
     }
 }
 
@@ -302,7 +623,9 @@ mod tests {
         });
         assert!(small.visible);
         assert_eq!(small.x, 1700 - 8 - 68);
-        assert_eq!(small.y, 1048 + (32 - 29) / 2);
+        // v2.2 clamps with a 2px taskbar inset; a 29px widget in a 32px bar
+        // pins to top+2 rather than the exact center (1049 -> 1050).
+        assert_eq!(small.y, 1048 + 2);
     }
 
     #[test]
@@ -358,6 +681,358 @@ mod tests {
             fullscreen_active: false,
         });
         assert!(!hidden_bar.visible);
+    }
+
+    fn v2_input(anchor: TaskbarAnchor, taskbar: RectPx, tray: Option<RectPx>) -> PlacementInputV2 {
+        PlacementInputV2 {
+            taskbar,
+            tray,
+            taskbar_icons: None,
+            monitor: RectPx {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            dpi: 96,
+            widget_width: 84,
+            widget_height: 44,
+            offset_dip: 8,
+            auto_hide: false,
+            fullscreen_active: false,
+            anchor,
+            taskbar_icons_centered: false,
+            show_desktop_sliver: false,
+        }
+    }
+
+    const BOTTOM_BAR: RectPx = RectPx {
+        left: 0,
+        top: 1032,
+        right: 1920,
+        bottom: 1080,
+    };
+    const TRAY_RIGHT: RectPx = RectPx {
+        left: 1620,
+        top: 1032,
+        right: 1920,
+        bottom: 1080,
+    };
+    const TOP_BAR: RectPx = RectPx {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 48,
+    };
+    const TRAY_TOP_BAR: RectPx = RectPx {
+        left: 1620,
+        top: 0,
+        right: 1920,
+        bottom: 48,
+    };
+    const LEFT_BAR: RectPx = RectPx {
+        left: 0,
+        top: 0,
+        right: 48,
+        bottom: 1080,
+    };
+    const TRAY_LEFT_BAR: RectPx = RectPx {
+        left: 0,
+        top: 900,
+        right: 48,
+        bottom: 1080,
+    };
+    const RIGHT_BAR: RectPx = RectPx {
+        left: 1872,
+        top: 0,
+        right: 1920,
+        bottom: 1080,
+    };
+    const TRAY_RIGHT_BAR: RectPx = RectPx {
+        left: 1872,
+        top: 900,
+        right: 1920,
+        bottom: 1080,
+    };
+
+    #[test]
+    fn anchor_keys_round_trip_and_aliases() {
+        for anchor in TaskbarAnchor::ALL {
+            assert_eq!(TaskbarAnchor::from_key(anchor.as_key()), Some(anchor));
+        }
+        assert_eq!(
+            TaskbarAnchor::from_key("NEAR_TRAY"),
+            Some(TaskbarAnchor::NearTray)
+        );
+        assert_eq!(
+            TaskbarAnchor::from_key("taskbar_left"),
+            Some(TaskbarAnchor::TaskbarLeft)
+        );
+        assert_eq!(
+            TaskbarAnchor::from_key("Taskbar_Center"),
+            Some(TaskbarAnchor::TaskbarCenter)
+        );
+        assert_eq!(
+            TaskbarAnchor::from_key("taskbar_right"),
+            Some(TaskbarAnchor::TaskbarRight)
+        );
+        assert_eq!(
+            TaskbarAnchor::from_key("taskbar_bottom"),
+            Some(TaskbarAnchor::TaskbarBottom)
+        );
+        assert_eq!(
+            TaskbarAnchor::from_key("taskbar_top"),
+            Some(TaskbarAnchor::TaskbarTop)
+        );
+        assert_eq!(
+            TaskbarAnchor::from_key("floating_desktop"),
+            Some(TaskbarAnchor::FloatingDesktop)
+        );
+        assert_eq!(TaskbarAnchor::from_key("bogus"), None);
+        assert_eq!(TaskbarAnchor::default(), TaskbarAnchor::NearTray);
+    }
+
+    #[test]
+    fn horizontal_bottom_taskbar_all_anchors() {
+        // NearTray: left of tray (1620) minus 8px offset minus 84px widget.
+        let r = compute_taskbar_placement_v2(v2_input(
+            TaskbarAnchor::NearTray,
+            BOTTOM_BAR,
+            Some(TRAY_RIGHT),
+        ));
+        assert!(r.visible);
+        assert_eq!(r.x, 1620 - 8 - 84);
+        assert_eq!(r.y, 1032 + (48 - 44) / 2);
+
+        // TaskbarLeft: taskbar.left + offset.
+        let r = compute_taskbar_placement_v2(v2_input(
+            TaskbarAnchor::TaskbarLeft,
+            BOTTOM_BAR,
+            Some(TRAY_RIGHT),
+        ));
+        assert_eq!(r.x, 8);
+
+        // TaskbarCenter: center of free area [0, 1620).
+        let r = compute_taskbar_placement_v2(v2_input(
+            TaskbarAnchor::TaskbarCenter,
+            BOTTOM_BAR,
+            Some(TRAY_RIGHT),
+        ));
+        assert_eq!(r.x, (1620 - 84) / 2);
+
+        // TaskbarRight: far edge minus offset and widget (no sliver reserved).
+        let r = compute_taskbar_placement_v2(v2_input(
+            TaskbarAnchor::TaskbarRight,
+            BOTTOM_BAR,
+            Some(TRAY_RIGHT),
+        ));
+        assert_eq!(r.x, 1920 - 8 - 84);
+
+        // With sliver: extra ~8px reserve at 96 DPI.
+        let mut input = v2_input(TaskbarAnchor::TaskbarRight, BOTTOM_BAR, Some(TRAY_RIGHT));
+        input.show_desktop_sliver = true;
+        let r = compute_taskbar_placement_v2(input);
+        assert_eq!(r.x, 1920 - 8 - 84 - 8);
+
+        // FloatingDesktop: centered on monitor, 8px above the bar.
+        let r = compute_taskbar_placement_v2(v2_input(
+            TaskbarAnchor::FloatingDesktop,
+            BOTTOM_BAR,
+            Some(TRAY_RIGHT),
+        ));
+        assert_eq!(r.x, (1920 - 84) / 2);
+        assert_eq!(r.y, 1032 - 8 - 44);
+    }
+
+    #[test]
+    fn horizontal_top_taskbar_all_anchors() {
+        let r = compute_taskbar_placement_v2(v2_input(
+            TaskbarAnchor::NearTray,
+            TOP_BAR,
+            Some(TRAY_TOP_BAR),
+        ));
+        assert_eq!(r.x, 1620 - 8 - 84);
+        assert_eq!(r.y, (48 - 44) / 2);
+
+        let r = compute_taskbar_placement_v2(v2_input(
+            TaskbarAnchor::TaskbarCenter,
+            TOP_BAR,
+            Some(TRAY_TOP_BAR),
+        ));
+        assert_eq!(r.x, (1620 - 84) / 2);
+
+        // FloatingDesktop mirrors below the top bar.
+        let r = compute_taskbar_placement_v2(v2_input(
+            TaskbarAnchor::FloatingDesktop,
+            TOP_BAR,
+            Some(TRAY_TOP_BAR),
+        ));
+        assert_eq!(r.y, 48 + 8);
+        assert_eq!(r.x, (1920 - 84) / 2);
+    }
+
+    #[test]
+    fn vertical_left_taskbar_all_anchors() {
+        // Widget is 84 wide x 44 high in the shared helper; NearTray anchors above tray.top.
+        // The 84px widget is wider than the 48px bar, so x clamps to the left edge.
+        let r = compute_taskbar_placement_v2(v2_input(
+            TaskbarAnchor::NearTray,
+            LEFT_BAR,
+            Some(TRAY_LEFT_BAR),
+        ));
+        assert!(r.visible);
+        assert_eq!(r.y, 900 - 8 - 44);
+        assert_eq!(r.x, LEFT_BAR.left + 2);
+
+        let r = compute_taskbar_placement_v2(v2_input(
+            TaskbarAnchor::TaskbarTop,
+            LEFT_BAR,
+            Some(TRAY_LEFT_BAR),
+        ));
+        assert_eq!(r.y, 8);
+
+        // Free area above tray is [0, 900): centered vertically.
+        let r = compute_taskbar_placement_v2(v2_input(
+            TaskbarAnchor::TaskbarCenter,
+            LEFT_BAR,
+            Some(TRAY_LEFT_BAR),
+        ));
+        assert_eq!(r.y, (900 - 44) / 2);
+
+        let r = compute_taskbar_placement_v2(v2_input(
+            TaskbarAnchor::TaskbarBottom,
+            LEFT_BAR,
+            Some(TRAY_LEFT_BAR),
+        ));
+        assert_eq!(r.y, 1080 - 8 - 44);
+
+        // FloatingDesktop sits to the right of the left-edge sidebar.
+        let r = compute_taskbar_placement_v2(v2_input(
+            TaskbarAnchor::FloatingDesktop,
+            LEFT_BAR,
+            Some(TRAY_LEFT_BAR),
+        ));
+        assert_eq!(r.x, 48 + 8);
+        assert_eq!(r.y, (1080 - 44) / 2);
+    }
+
+    #[test]
+    fn vertical_right_taskbar_all_anchors() {
+        let r = compute_taskbar_placement_v2(v2_input(
+            TaskbarAnchor::NearTray,
+            RIGHT_BAR,
+            Some(TRAY_RIGHT_BAR),
+        ));
+        assert_eq!(r.y, 900 - 8 - 44);
+
+        let r = compute_taskbar_placement_v2(v2_input(
+            TaskbarAnchor::TaskbarBottom,
+            RIGHT_BAR,
+            Some(TRAY_RIGHT_BAR),
+        ));
+        assert_eq!(r.y, 1080 - 8 - 44);
+
+        // FloatingDesktop sits to the left of the right-edge sidebar.
+        let r = compute_taskbar_placement_v2(v2_input(
+            TaskbarAnchor::FloatingDesktop,
+            RIGHT_BAR,
+            Some(TRAY_RIGHT_BAR),
+        ));
+        assert_eq!(r.x, 1872 - 8 - 84);
+        assert_eq!(r.y, (1080 - 44) / 2);
+    }
+
+    #[test]
+    fn cross_orientation_anchors_normalize() {
+        // TaskbarTop/Bottom on a horizontal bar map to Left/Right ends.
+        let r = compute_taskbar_placement_v2(v2_input(
+            TaskbarAnchor::TaskbarTop,
+            BOTTOM_BAR,
+            Some(TRAY_RIGHT),
+        ));
+        assert_eq!(r.x, 8);
+        let r = compute_taskbar_placement_v2(v2_input(
+            TaskbarAnchor::TaskbarBottom,
+            BOTTOM_BAR,
+            Some(TRAY_RIGHT),
+        ));
+        assert_eq!(r.x, 1920 - 8 - 84);
+
+        // TaskbarLeft/Right on a vertical bar map to Top/Bottom ends.
+        let r = compute_taskbar_placement_v2(v2_input(
+            TaskbarAnchor::TaskbarLeft,
+            LEFT_BAR,
+            Some(TRAY_LEFT_BAR),
+        ));
+        assert_eq!(r.y, 8);
+        let r = compute_taskbar_placement_v2(v2_input(
+            TaskbarAnchor::TaskbarRight,
+            LEFT_BAR,
+            Some(TRAY_LEFT_BAR),
+        ));
+        assert_eq!(r.y, 1080 - 8 - 44);
+    }
+
+    #[test]
+    fn placement_clamps_oversized_widget_inside_taskbar() {
+        let mut input = v2_input(TaskbarAnchor::TaskbarCenter, BOTTOM_BAR, Some(TRAY_RIGHT));
+        input.widget_width = 5000;
+        let r = compute_taskbar_placement_v2(input);
+        assert!(r.visible);
+        assert_eq!(r.x, BOTTOM_BAR.left + 2);
+        assert!(r.x + input.widget_width > BOTTOM_BAR.right); // overflows but pinned deterministically
+
+        let mut input = v2_input(TaskbarAnchor::FloatingDesktop, BOTTOM_BAR, Some(TRAY_RIGHT));
+        input.widget_width = 5000;
+        let r = compute_taskbar_placement_v2(input);
+        assert_eq!(r.x, 4);
+    }
+
+    #[test]
+    fn near_tray_falls_back_to_icon_cluster_or_reserve() {
+        // No tray, no icons: historical ~180px reserve from the right edge.
+        let r = compute_taskbar_placement_v2(v2_input(TaskbarAnchor::NearTray, BOTTOM_BAR, None));
+        assert_eq!(r.x, 1920 - 180 - 8 - 84);
+
+        // No tray, left-hugging icon cluster: anchors right of the cluster.
+        let mut input = v2_input(TaskbarAnchor::NearTray, BOTTOM_BAR, None);
+        input.taskbar_icons = Some(RectPx {
+            left: 40,
+            top: 1040,
+            right: 600,
+            bottom: 1072,
+        });
+        let r = compute_taskbar_placement_v2(input);
+        assert_eq!(r.x, 600 + 4 - 8 - 84);
+
+        // Centered icon cluster is ignored for the NearTray fallback.
+        let mut input = v2_input(TaskbarAnchor::NearTray, BOTTOM_BAR, None);
+        input.taskbar_icons = Some(RectPx {
+            left: 800,
+            top: 1040,
+            right: 1120,
+            bottom: 1072,
+        });
+        input.taskbar_icons_centered = true;
+        let r = compute_taskbar_placement_v2(input);
+        assert_eq!(r.x, 1920 - 180 - 8 - 84);
+    }
+
+    #[test]
+    fn v2_respects_fullscreen_and_autohide() {
+        let mut input = v2_input(TaskbarAnchor::TaskbarCenter, BOTTOM_BAR, Some(TRAY_RIGHT));
+        input.fullscreen_active = true;
+        assert!(!compute_taskbar_placement_v2(input).visible);
+
+        let mut input = v2_input(TaskbarAnchor::TaskbarLeft, BOTTOM_BAR, Some(TRAY_RIGHT));
+        input.auto_hide = true;
+        input.taskbar = RectPx {
+            left: 0,
+            top: 1078,
+            right: 1920,
+            bottom: 1126,
+        };
+        assert!(!compute_taskbar_placement_v2(input).visible);
     }
 
     #[test]

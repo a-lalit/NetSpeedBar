@@ -6,6 +6,9 @@ use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
+use windows::Win32::System::Registry::{
+    HKEY_CURRENT_USER, REG_VALUE_TYPE, RRF_RT_REG_DWORD, RegGetValueW,
+};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{
@@ -22,8 +25,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use crate::layout::{
-    LayoutMetrics, PlacementInput, PlacementResult, RectPx, compute_layout_metrics,
-    compute_taskbar_placement,
+    LayoutMetrics, PlacementInputV2, PlacementResult, RectPx, TaskbarAnchor,
+    compute_layout_metrics, compute_taskbar_placement_v2,
 };
 
 /// Coalesced internal message sent when `WinEvent` hooks detect a taskbar move/resize or foreground change.
@@ -61,6 +64,7 @@ pub trait TaskbarPlacer {
         widget_width: i32,
         prefer_two_lines: bool,
         offset_dip: i32,
+        anchor: TaskbarAnchor,
     ) -> TaskbarSnapshot;
     fn apply_placement(
         &mut self,
@@ -157,6 +161,52 @@ fn is_taskbar_auto_hide() -> bool {
     // SAFETY: Valid sized APPBARDATA struct passed to SHAppBarMessage(ABM_GETSTATE).
     let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut abd) };
     (state & (ABS_AUTOHIDE as usize)) != 0
+}
+
+/// Reads Explorer's taskbar icon alignment:
+/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\TaskbarAl`
+/// (0 = left-aligned icons, 1 = centered icons). Returns `false` on any error
+/// (missing value, older Windows, access denied) so callers can treat it as
+/// "unknown / left". Read once per `query_state` — it is event-driven, not per-tick.
+fn is_taskbar_icons_centered() -> bool {
+    let mut value: u32 = 0;
+    let mut value_type = REG_VALUE_TYPE::default();
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: `value`/`value_type`/`size` are valid out-buffers for a REG_DWORD
+    // query against the current user's own hive; no handles are opened.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced"),
+            w!("TaskbarAl"),
+            RRF_RT_REG_DWORD,
+            Some(std::ptr::from_mut(&mut value_type)),
+            Some(std::ptr::from_mut(&mut value).cast()),
+            Some(std::ptr::from_mut(&mut size)),
+        )
+    };
+    status.is_ok() && value == 1
+}
+
+/// Locates the bounding rect of the taskbar icon cluster inside `shell_tray`.
+/// Windows 11 exposes it as `TaskListThumbnailWnd` (newer builds) or
+/// `MSTaskListWClass` (older builds); both are tried and absence is tolerated.
+fn find_task_icons_rect(shell_tray: HWND) -> Option<RectPx> {
+    for class in [w!("TaskListThumbnailWnd"), w!("MSTaskListWClass")] {
+        // SAFETY: Searching direct children of the valid taskbar HWND for a
+        // known shell class name; `class` is a static null-terminated PCWSTR.
+        let Ok(child) = (unsafe { FindWindowExW(Some(shell_tray), None, class, PCWSTR::null()) })
+        else {
+            continue;
+        };
+        let mut r = RECT::default();
+        // SAFETY: `child` is a valid HWND returned by FindWindowExW and `r` is
+        // a properly sized RECT out-pointer.
+        if unsafe { GetWindowRect(child, &mut r) }.is_ok() {
+            return Some(to_rect_px(r));
+        }
+    }
+    None
 }
 
 unsafe extern "system" fn win_event_proc(
@@ -338,6 +388,7 @@ impl TaskbarPlacer for LayeredTaskbarPlacer {
         widget_width: i32,
         prefer_two_lines: bool,
         offset_dip: i32,
+        anchor: TaskbarAnchor,
     ) -> TaskbarSnapshot {
         self.refresh_handles_if_needed();
 
@@ -399,9 +450,15 @@ impl TaskbarPlacer for LayeredTaskbarPlacer {
         };
 
         let auto_hide = is_taskbar_auto_hide();
-        let placement = compute_taskbar_placement(PlacementInput {
+        let taskbar_icons = find_task_icons_rect(self.shell_tray);
+        let taskbar_icons_centered = is_taskbar_icons_centered();
+        // Windows 11 always renders the thin Show Desktop sliver at the far end
+        // of the taskbar unless auto-hide has slid the whole bar off-screen.
+        let show_desktop_sliver = !auto_hide;
+        let placement = compute_taskbar_placement_v2(PlacementInputV2 {
             taskbar: to_rect_px(tb_rect),
             tray: tray_rect,
+            taskbar_icons,
             monitor: mon_rect,
             dpi,
             widget_width,
@@ -409,6 +466,9 @@ impl TaskbarPlacer for LayeredTaskbarPlacer {
             offset_dip,
             auto_hide,
             fullscreen_active,
+            anchor,
+            taskbar_icons_centered,
+            show_desktop_sliver,
         });
 
         TaskbarSnapshot {

@@ -62,36 +62,36 @@ impl Rgba {
     }
 }
 
-/// All 14 Figma "Top Bar Monitor" style-concept themes plus Classic v1 transparent text.
+/// Curated v2.2 style roster: 14 themed concepts plus Classic v1 transparent text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StyleTheme {
-    /// 01. Pulse — Rolling sparklines with traffic-light alert colors & fixed-blue network.
+    /// 01. Neon — Dark charcoal glass pill with cyan/violet accents and layered glow arcs.
     #[default]
+    Neon,
+    /// 02. Spark — Minimalist Fluent capsule with dual sparkline micro-strip & status dot.
+    Spark,
+    /// 03. Wave — Fluid sine-wave ribbon flowing with net up/down throughput.
+    Wave,
+    /// 04. Tile — Two rounded sub-pills (Upload pill + Download pill) with fill levels.
+    Tile,
+    /// 05. Pulse — Rolling sparklines with traffic-light alert colors & fixed-blue network.
     Pulse,
-    /// 02. Rings — Clockwise donut rings + concentric down/up network rings.
+    /// 06. Rings — Clockwise donut rings + concentric down/up network rings.
     Rings,
-    /// 03. Gauge — Instrument-cluster 180-degree gauges with white needles & warm amber palette.
+    /// 07. Gauge — Instrument-cluster 180-degree gauges with white needles & warm amber palette.
     Gauge,
-    /// 04. Terminal — Monospace CRT-green/amber readouts with block-character bars.
+    /// 08. Terminal — Monospace CRT-green/amber readouts with block-character bars.
     Terminal,
-    /// 05. Liquid Glass — Rounded liquid-fill tanks with wavy surface & frosted glass card.
+    /// 09. Liquid Glass — Rounded liquid-fill tanks with wavy surface & frosted glass card.
     LiquidGlass,
-    /// 06. Heat Map — Cold-blue-to-hot-red thermal core grid & time-strip heat bars.
+    /// 10. Heat Map — Cold-blue-to-hot-red thermal core grid & time-strip heat bars.
     HeatMap,
-    /// 07. Bento — Light warm-cream bento grid with solid number tiles & Ubuntu-orange accent.
-    Bento,
-    /// 08. Stacked Area — Task-Manager-style 3-layer stacked area (User/System/Disk) with alert outline.
+    /// 11. Stacked Area — Task-Manager-style 3-layer stacked area (User/System/Disk) with alert outline.
     StackedArea,
-    /// 09. LED Meter — Audio-style vertical & horizontal LED segments with peak-hold markers.
+    /// 12. LED Meter — Audio-style vertical & horizontal LED segments with peak-hold markers.
     LedMeter,
-    /// 10. Orbit — Single concentric 270-degree open-ring glyph (CPU/Memory/Network).
+    /// 13. Orbit — Single concentric 270-degree open-ring glyph (CPU/Memory/Network).
     Orbit,
-    /// 11. Aurora — Flowing gradient network ribbon with soft resource glows.
-    Aurora,
-    /// 12. Waveform — Oscilloscope-style down/up traces over a dark grid.
-    Waveform,
-    /// 13. HUD — Compact radar/target telemetry dial with numeric readout.
-    Hud,
     /// 14. Spectrum — Frequency-band utilization bars for CPU/RAM/Disk/Net.
     Spectrum,
     /// Classic v1 — Minimal transparent Windows 11 taskbar text.
@@ -100,38 +100,38 @@ pub enum StyleTheme {
 
 impl StyleTheme {
     pub const ALL: [Self; 15] = [
+        Self::Neon,
+        Self::Spark,
+        Self::Wave,
+        Self::Tile,
         Self::Pulse,
         Self::Rings,
         Self::Gauge,
         Self::Terminal,
         Self::LiquidGlass,
         Self::HeatMap,
-        Self::Bento,
         Self::StackedArea,
         Self::LedMeter,
         Self::Orbit,
-        Self::Aurora,
-        Self::Waveform,
-        Self::Hud,
         Self::Spectrum,
         Self::Classic,
     ];
 
     pub const fn as_key(self) -> &'static str {
         match self {
+            Self::Neon => "neon",
+            Self::Spark => "spark",
+            Self::Wave => "wave",
+            Self::Tile => "tile",
             Self::Pulse => "pulse",
             Self::Rings => "rings",
             Self::Gauge => "gauge",
             Self::Terminal => "terminal",
             Self::LiquidGlass => "liquid_glass",
             Self::HeatMap => "heat_map",
-            Self::Bento => "bento",
             Self::StackedArea => "stacked_area",
             Self::LedMeter => "led_meter",
             Self::Orbit => "orbit",
-            Self::Aurora => "aurora",
-            Self::Waveform => "waveform",
-            Self::Hud => "hud",
             Self::Spectrum => "spectrum",
             Self::Classic => "classic",
         }
@@ -139,19 +139,19 @@ impl StyleTheme {
 
     pub const fn display_name(self) -> &'static str {
         match self {
+            Self::Neon => "Neon",
+            Self::Spark => "Spark",
+            Self::Wave => "Wave",
+            Self::Tile => "Tile",
             Self::Pulse => "Pulse",
             Self::Rings => "Rings",
             Self::Gauge => "Gauge",
             Self::Terminal => "Terminal",
             Self::LiquidGlass => "Liquid Glass",
             Self::HeatMap => "Heat Map",
-            Self::Bento => "Bento",
             Self::StackedArea => "Stacked Area",
             Self::LedMeter => "LED Meter",
             Self::Orbit => "Orbit",
-            Self::Aurora => "Aurora",
-            Self::Waveform => "Waveform",
-            Self::Hud => "HUD",
             Self::Spectrum => "Spectrum",
             Self::Classic => "Classic (v1)",
         }
@@ -159,7 +159,15 @@ impl StyleTheme {
 
     pub fn from_key(s: &str) -> Option<Self> {
         let normalized = s.trim();
-        if normalized.eq_ignore_ascii_case("pulse") {
+        if normalized.eq_ignore_ascii_case("neon") {
+            Some(Self::Neon)
+        } else if normalized.eq_ignore_ascii_case("spark") {
+            Some(Self::Spark)
+        } else if normalized.eq_ignore_ascii_case("wave") {
+            Some(Self::Wave)
+        } else if normalized.eq_ignore_ascii_case("tile") {
+            Some(Self::Tile)
+        } else if normalized.eq_ignore_ascii_case("pulse") {
             Some(Self::Pulse)
         } else if normalized.eq_ignore_ascii_case("rings") {
             Some(Self::Rings)
@@ -177,8 +185,6 @@ impl StyleTheme {
             || normalized.eq_ignore_ascii_case("heatmap")
         {
             Some(Self::HeatMap)
-        } else if normalized.eq_ignore_ascii_case("bento") {
-            Some(Self::Bento)
         } else if normalized.eq_ignore_ascii_case("stacked_area")
             || normalized.eq_ignore_ascii_case("stacked-area")
             || normalized.eq_ignore_ascii_case("stackedarea")
@@ -191,12 +197,6 @@ impl StyleTheme {
             Some(Self::LedMeter)
         } else if normalized.eq_ignore_ascii_case("orbit") {
             Some(Self::Orbit)
-        } else if normalized.eq_ignore_ascii_case("aurora") {
-            Some(Self::Aurora)
-        } else if normalized.eq_ignore_ascii_case("waveform") {
-            Some(Self::Waveform)
-        } else if normalized.eq_ignore_ascii_case("hud") {
-            Some(Self::Hud)
         } else if normalized.eq_ignore_ascii_case("spectrum") {
             Some(Self::Spectrum)
         } else if normalized.eq_ignore_ascii_case("classic") {
@@ -212,13 +212,89 @@ impl StyleTheme {
 
     #[allow(dead_code)]
     pub const fn is_light(self) -> bool {
-        matches!(self, Self::Bento)
+        matches!(self, Self::Spark)
     }
 
     /// Exact palettes sampled from the Figma concept reference boards.
     pub const fn palette(self, system_light_taskbar: bool) -> ThemePalette {
         match self {
-            // 01. Pulse: ok=#4ADE80, warn=#FACC15, crit=#F87171, accent=#60A5FA, card=#222429, track=#363A45
+            // 01. Neon: dark charcoal glass, cyan #22D3EE + violet #A78BFA accents.
+            Self::Neon => ThemePalette {
+                bar_bg: Rgba::new(0x12, 0x14, 0x1C, 230),
+                flyout_bg: Rgba::new(0x16, 0x1A, 0x26, 248),
+                card_bg: Rgba::new(0x1C, 0x22, 0x30, 255),
+                border: Rgba::new(0x38, 0x46, 0x68, 215),
+                track_bg: Rgba::new(0x26, 0x2E, 0x44, 255),
+                text_primary: Rgba::rgb(0xF0, 0xF6, 0xFF),
+                text_muted: Rgba::rgb(0x93, 0xA3, 0xBF),
+                load_low: Rgba::rgb(0x22, 0xD3, 0xEE),
+                load_mid: Rgba::rgb(0xFB, 0xBF, 0x24),
+                load_high: Rgba::rgb(0xFB, 0x71, 0x85),
+                accent_primary: Rgba::rgb(0x22, 0xD3, 0xEE),
+                accent_secondary: Rgba::rgb(0xA7, 0x8B, 0xFA),
+                accent_tertiary: Rgba::rgb(0xF0, 0xAB, 0xFC),
+                accent_quaternary: Rgba::rgb(0x34, 0xD3, 0x99),
+                corner_radius_dip: 10.0,
+                flyout_radius_dip: 18.0,
+            },
+            // 02. Spark: light Fluent capsule, near-black text, Microsoft accent colors.
+            Self::Spark => ThemePalette {
+                bar_bg: Rgba::new(0xF4, 0xF4, 0xF8, 218),
+                flyout_bg: Rgba::new(0xF7, 0xF7, 0xFA, 248),
+                card_bg: Rgba::rgb(0xFF, 0xFF, 0xFF),
+                border: Rgba::new(0xD6, 0xD6, 0xDE, 230),
+                track_bg: Rgba::new(0xE2, 0xE2, 0xEA, 255),
+                text_primary: Rgba::rgb(0x1C, 0x1C, 0x1E),
+                text_muted: Rgba::rgb(0x6B, 0x6B, 0x72),
+                load_low: Rgba::rgb(0x28, 0xA7, 0x45),
+                load_mid: Rgba::rgb(0xFF, 0x9F, 0x0A),
+                load_high: Rgba::rgb(0xD7, 0x00, 0x15),
+                accent_primary: Rgba::rgb(0x00, 0x78, 0xD4),
+                accent_secondary: Rgba::rgb(0xAF, 0x52, 0xDE),
+                accent_tertiary: Rgba::rgb(0x0A, 0x84, 0xFF),
+                accent_quaternary: Rgba::rgb(0x30, 0xD1, 0x58),
+                corner_radius_dip: 14.0,
+                flyout_radius_dip: 18.0,
+            },
+            // 03. Wave: deep teal-navy fluid ribbon, cyan/violet flow accents.
+            Self::Wave => ThemePalette {
+                bar_bg: Rgba::new(0x0A, 0x12, 0x18, 236),
+                flyout_bg: Rgba::new(0x0D, 0x18, 0x20, 248),
+                card_bg: Rgba::new(0x12, 0x20, 0x2A, 255),
+                border: Rgba::new(0x1E, 0x4A, 0x5C, 215),
+                track_bg: Rgba::new(0x16, 0x33, 0x42, 255),
+                text_primary: Rgba::rgb(0xF0, 0xFD, 0xFA),
+                text_muted: Rgba::rgb(0x7F, 0xA8, 0xB0),
+                load_low: Rgba::rgb(0x2D, 0xD4, 0xBF),
+                load_mid: Rgba::rgb(0xFB, 0xBF, 0x24),
+                load_high: Rgba::rgb(0xF8, 0x71, 0x71),
+                accent_primary: Rgba::rgb(0x22, 0xD3, 0xEE),
+                accent_secondary: Rgba::rgb(0xA7, 0x8B, 0xFA),
+                accent_tertiary: Rgba::rgb(0x34, 0xD3, 0x99),
+                accent_quaternary: Rgba::rgb(0xF4, 0x72, 0xB6),
+                corner_radius_dip: 10.0,
+                flyout_radius_dip: 16.0,
+            },
+            // 04. Tile: Windows 11 Mica/Fluent segmented tile, cool slate with blue/violet pills.
+            Self::Tile => ThemePalette {
+                bar_bg: Rgba::new(0x1C, 0x1E, 0x24, 232),
+                flyout_bg: Rgba::new(0x22, 0x24, 0x2B, 246),
+                card_bg: Rgba::new(0x2A, 0x2D, 0x35, 255),
+                border: Rgba::new(0x40, 0x45, 0x52, 215),
+                track_bg: Rgba::new(0x36, 0x3A, 0x44, 255),
+                text_primary: Rgba::rgb(0xF2, 0xF4, 0xF8),
+                text_muted: Rgba::rgb(0x9A, 0xA2, 0xB0),
+                load_low: Rgba::rgb(0x4C, 0xC2, 0xFF),
+                load_mid: Rgba::rgb(0xFB, 0xBF, 0x24),
+                load_high: Rgba::rgb(0xFB, 0x71, 0x85),
+                accent_primary: Rgba::rgb(0x60, 0xCD, 0xFF),
+                accent_secondary: Rgba::rgb(0x9D, 0x8C, 0xFF),
+                accent_tertiary: Rgba::rgb(0x22, 0xD3, 0xEE),
+                accent_quaternary: Rgba::rgb(0x34, 0xD3, 0x99),
+                corner_radius_dip: 8.0,
+                flyout_radius_dip: 14.0,
+            },
+            // 05. Pulse: ok=#4ADE80, warn=#FACC15, crit=#F87171, accent=#60A5FA, card=#222429, track=#363A45
             Self::Pulse => ThemePalette {
                 bar_bg: Rgba::new(0x16, 0x18, 0x1D, 232),
                 flyout_bg: Rgba::new(0x1D, 0x1F, 0x24, 248),
@@ -332,26 +408,7 @@ impl StyleTheme {
                 corner_radius_dip: 6.0,
                 flyout_radius_dip: 14.0,
             },
-            // 07. Bento: Light warm cream #EFEBE2, white cards #FFFFFF, ok=#16A34A, warn=#D97706, crit=#DC2626, accent=#E95420 (Ubuntu orange)
-            Self::Bento => ThemePalette {
-                bar_bg: Rgba::new(0x1A, 0x1A, 0x1D, 236),
-                flyout_bg: Rgba::new(0xF1, 0xED, 0xE4, 252),
-                card_bg: Rgba::new(0xFF, 0xFF, 0xFF, 255),
-                border: Rgba::new(0xE2, 0xDC, 0xD1, 255),
-                track_bg: Rgba::new(0xE3, 0xDE, 0xD4, 255),
-                text_primary: Rgba::rgb(0x1C, 0x1B, 0x19),
-                text_muted: Rgba::rgb(0x78, 0x74, 0x6C),
-                load_low: Rgba::rgb(0x16, 0xA3, 0x4A),
-                load_mid: Rgba::rgb(0xD9, 0x77, 0x06),
-                load_high: Rgba::rgb(0xDC, 0x26, 0x26),
-                accent_primary: Rgba::rgb(0x16, 0xA3, 0x4A),
-                accent_secondary: Rgba::rgb(0xE9, 0x54, 0x20),
-                accent_tertiary: Rgba::rgb(0xD9, 0x77, 0x06),
-                accent_quaternary: Rgba::rgb(0xDC, 0x26, 0x26),
-                corner_radius_dip: 8.0,
-                flyout_radius_dip: 16.0,
-            },
-            // 08. Stacked Area: ok=#34D399, warn=#FBBF24, crit=#FB7185, accent=#A78BFA, user=#60A5FA, sys=#FB923C, io=#F472B6
+            // 11. Stacked Area: ok=#34D399, warn=#FBBF24, crit=#FB7185, accent=#A78BFA, user=#60A5FA, sys=#FB923C, io=#F472B6
             Self::StackedArea => ThemePalette {
                 bar_bg: Rgba::new(0x12, 0x16, 0x24, 234),
                 flyout_bg: Rgba::new(0x17, 0x1C, 0x2B, 248),
@@ -407,63 +464,6 @@ impl StyleTheme {
                 accent_quaternary: Rgba::rgb(0xFB, 0x71, 0x85),
                 corner_radius_dip: 8.0,
                 flyout_radius_dip: 14.0,
-            },
-            // 11. Aurora: flowing cyan/violet network aurora over deep space navy.
-            Self::Aurora => ThemePalette {
-                bar_bg: Rgba::new(0x0B, 0x12, 0x24, 236),
-                flyout_bg: Rgba::new(0x10, 0x18, 0x30, 248),
-                card_bg: Rgba::new(0x16, 0x22, 0x3D, 255),
-                border: Rgba::new(0x45, 0x63, 0x9E, 210),
-                track_bg: Rgba::new(0x1D, 0x2A, 0x48, 255),
-                text_primary: Rgba::rgb(0xF0, 0xF7, 0xFF),
-                text_muted: Rgba::rgb(0x8E, 0xA3, 0xC7),
-                load_low: Rgba::rgb(0x22, 0xD3, 0xEE),
-                load_mid: Rgba::rgb(0xA7, 0x8B, 0xFA),
-                load_high: Rgba::rgb(0xFB, 0x71, 0x85),
-                accent_primary: Rgba::rgb(0x22, 0xD3, 0xEE),
-                accent_secondary: Rgba::rgb(0xA7, 0x8B, 0xFA),
-                accent_tertiary: Rgba::rgb(0xF0, 0xAB, 0xFC),
-                accent_quaternary: Rgba::rgb(0x34, 0xD3, 0x99),
-                corner_radius_dip: 10.0,
-                flyout_radius_dip: 18.0,
-            },
-            // 12. Waveform: oscilloscope cyan trace on near-black with phosphor green CPU.
-            Self::Waveform => ThemePalette {
-                bar_bg: Rgba::new(0x04, 0x0A, 0x0D, 240),
-                flyout_bg: Rgba::new(0x06, 0x10, 0x14, 250),
-                card_bg: Rgba::new(0x0A, 0x18, 0x1E, 255),
-                border: Rgba::new(0x12, 0x5B, 0x63, 230),
-                track_bg: Rgba::new(0x0E, 0x27, 0x2E, 255),
-                text_primary: Rgba::rgb(0xD9, 0xFF, 0xF2),
-                text_muted: Rgba::rgb(0x62, 0xA8, 0xA0),
-                load_low: Rgba::rgb(0x34, 0xD3, 0x99),
-                load_mid: Rgba::rgb(0xFB, 0xBF, 0x24),
-                load_high: Rgba::rgb(0xFB, 0x71, 0x85),
-                accent_primary: Rgba::rgb(0x22, 0xD3, 0xEE),
-                accent_secondary: Rgba::rgb(0x34, 0xD3, 0x99),
-                accent_tertiary: Rgba::rgb(0xF0, 0xAB, 0xFC),
-                accent_quaternary: Rgba::rgb(0xFB, 0xBF, 0x24),
-                corner_radius_dip: 4.0,
-                flyout_radius_dip: 10.0,
-            },
-            // 13. HUD: tactical slate target dial with amber/cyan telemetry accents.
-            Self::Hud => ThemePalette {
-                bar_bg: Rgba::new(0x10, 0x14, 0x1A, 238),
-                flyout_bg: Rgba::new(0x14, 0x1A, 0x22, 248),
-                card_bg: Rgba::new(0x1B, 0x22, 0x2C, 255),
-                border: Rgba::new(0x38, 0x52, 0x6B, 230),
-                track_bg: Rgba::new(0x26, 0x33, 0x42, 255),
-                text_primary: Rgba::rgb(0xF8, 0xFA, 0xFC),
-                text_muted: Rgba::rgb(0x93, 0xA8, 0xBC),
-                load_low: Rgba::rgb(0x4A, 0xDE, 0x80),
-                load_mid: Rgba::rgb(0xF5, 0x9E, 0x0B),
-                load_high: Rgba::rgb(0xF8, 0x71, 0x71),
-                accent_primary: Rgba::rgb(0xF5, 0x9E, 0x0B),
-                accent_secondary: Rgba::rgb(0x22, 0xD3, 0xEE),
-                accent_tertiary: Rgba::rgb(0xA3, 0xE6, 0x35),
-                accent_quaternary: Rgba::rgb(0xFB, 0x71, 0x85),
-                corner_radius_dip: 5.0,
-                flyout_radius_dip: 12.0,
             },
             // 14. Spectrum: dark indigo analyzer with rainbow-ish band accents.
             Self::Spectrum => ThemePalette {

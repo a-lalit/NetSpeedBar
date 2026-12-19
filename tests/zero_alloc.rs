@@ -1,4 +1,4 @@
-//! Verifies zero heap allocations per steady-state 1 Hz tick across all 11 theme
+//! Verifies zero heap allocations per steady-state 1 Hz tick across all 15 theme
 //! styles (taskbar strip + flyout) and measures steady-state compute cost.
 
 use std::alloc::{GlobalAlloc, Layout, System};

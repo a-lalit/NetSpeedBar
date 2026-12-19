@@ -12,6 +12,8 @@ pub enum DisplayMode {
     NetSpeedOnly,
     /// Compact CPU + RAM + Net pill suited for narrow/small taskbars.
     CompactPill,
+    /// Unified rounded card: ↓/↑ speeds on one side, mini utilization ring on the other.
+    CompactCard,
 }
 
 impl DisplayMode {
@@ -20,6 +22,7 @@ impl DisplayMode {
             Self::ResourceMonitor => "resource_monitor",
             Self::NetSpeedOnly => "net_speed",
             Self::CompactPill => "compact_pill",
+            Self::CompactCard => "compact_card",
         }
     }
 
@@ -28,6 +31,7 @@ impl DisplayMode {
             Self::ResourceMonitor => "Resource Monitor (CPU + RAM + Net)",
             Self::NetSpeedOnly => "Net Speed Only",
             Self::CompactPill => "Compact Pill",
+            Self::CompactCard => "Compact Card",
         }
     }
 
@@ -39,6 +43,12 @@ impl DisplayMode {
             Some(Self::NetSpeedOnly)
         } else if k.eq_ignore_ascii_case("compact_pill") || k.eq_ignore_ascii_case("compact") {
             Some(Self::CompactPill)
+        } else if k.eq_ignore_ascii_case("compact_card")
+            || k.eq_ignore_ascii_case("compactcard")
+            || k.eq_ignore_ascii_case("compact-card")
+            || k.eq_ignore_ascii_case("card")
+        {
+            Some(Self::CompactCard)
         } else {
             None
         }
@@ -292,7 +302,7 @@ pub fn format_pct(pct: f32) -> StackStr<8> {
     out
 }
 
-/// Formats an integer number like `"42"` without `%` (used in Bento tiles & Heat Map cells).
+/// Formats an integer number like `"42"` without `%` (used in Heat Map cells).
 pub fn format_int(val: f32) -> StackStr<8> {
     let v = val.clamp(0.0, 100.0).round() as u32;
     let mut out = StackStr::<8>::empty();
@@ -457,6 +467,7 @@ mod tests {
             DisplayMode::ResourceMonitor,
             DisplayMode::NetSpeedOnly,
             DisplayMode::CompactPill,
+            DisplayMode::CompactCard,
         ] {
             assert_eq!(DisplayMode::from_key(mode.as_key()), Some(mode));
         }

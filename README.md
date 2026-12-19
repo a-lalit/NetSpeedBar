@@ -1,8 +1,8 @@
 <div align="center">
   <img src="assets/icon.png" alt="NetSpeedBar Icon" width="96" height="96" />
-  <h1>NetSpeedBar v2</h1>
+  <h1>NetSpeedBar v2.2</h1>
   <p>
-    <strong>A featherweight, native Windows 11 (ARM64 &amp; x86_64) taskbar network &amp; resource monitor with 10 visual theme concepts.</strong><br />
+    <strong>A featherweight, native Windows 11 (ARM64 &amp; x86_64) taskbar network &amp; resource monitor with 14 visual theme styles.</strong><br />
     Pure Rust &bull; Win32 + GDI / Direct2D &bull; Zero background runtime &bull; 0 heap allocations/tick
   </p>
 
@@ -17,6 +17,13 @@
 
 ---
 
+## What's New in v2.2.0
+
+- **Taskbar Position Selector** — Pin the widget anywhere on the taskbar via the right-click **Taskbar Position** menu or `position` in `config.toml`: `near_tray` (default), `left` (next to Start), `center`, `right`, `bottom`/`top` (vertical taskbars), or `floating` (desktop overlay). Smart detection handles centered vs left-aligned taskbar icons, all four taskbar edges, vertical sidebars, the Show Desktop sliver, and multi-monitor `Shell_SecondaryTrayWnd` bars. Pure-Rust geometry in `layout.rs`, event-driven (no polling).
+- **4 New Flagship Styles + Retirement of Weak Ones** — `aurora`, `waveform`, `hud`, and `bento` are gone. New: **Neon** (new default — dark glass pill, cyan/violet glow arcs), **Spark** (minimalist dual-sparkline capsule with status dot), **Wave** (fluid sine-ribbon flow), and **Tile** (dual Upload/Download pills with fill levels). 14 curated styles + Classic remain.
+- **New Compact Card Display Mode** — `display_mode = "compact_card"` renders a unified rounded card: live ↓/↑ speeds plus a mini utilization ring.
+- **Polished Visuals** — Cleaner padding, contrast, and anti-aliasing across all DPIs (96–192) and taskbar heights (32–56 DIP), dark and light themes.
+
 ## What's New in v2.1.0
 
 - **4 New Themes** — `aurora`, `waveform`, `hud`, and `spectrum` join the existing 10 concepts + Classic (15 total), all rendered with the same zero-allocation primitives.
@@ -27,23 +34,23 @@
 ## What's New in v2.0.0
 
 - **Full-Fledged Resource Monitor (Taskbar Strip + Click-to-Open Flyout)** — Monitors live **CPU** (total + user/system split via `GetSystemTimes`), **RAM** (`GlobalMemoryStatusEx`), **Network** (`↑`/`↓` throughput + session totals via `GetIfTable2`/`GetIfEntry2`), and **Disk** (I/O activity % + read/write throughput via `IOCTL_DISK_PERFORMANCE` + `C:` volume usage via `GetDiskFreeSpaceExW`). Left-click the taskbar strip to toggle a live-updating `348×460 DIP` layered flyout popover anchored above the widget, including session totals/averages/peaks and a per-adapter breakdown.
-- **All 14 Figma Theme Concepts (+ Classic v1)** — Switch instantly from the right-click **Theme Style** menu or `config.toml`:
-  1. **Pulse** — Rolling sparklines (CPU traffic-light, Memory green, Network fixed blue `#60A5FA`) + expanded trend card flyout.
-  2. **Rings** — Clockwise donut rings (concentric Down/Up for Network) + 2×2 system ring grid flyout.
-  3. **Gauge** — 180° instrument-cluster gauges with white needles + performance dashboard flyout.
-  4. **Terminal** — Monospace CRT-green/amber/red readout + `$ netspeedbar --details` block-bar flyout.
-  5. **Liquid Glass** — Wavy liquid-filled rounded tanks + frosted dual-wave network flyout.
-  6. **Heat Map** — 4×4 cold-blue-to-hot-red thermal grid + 8×2 thermal tiles & 48-second history strips flyout.
-  7. **Bento** — Solid alert-colored number tiles + warm-cream (`#F1EDE4`) asymmetric light bento card flyout with Ubuntu-orange accent.
-  8. **Stacked Area** — Task-Manager-style User/System/Disk I/O stacked area charts with alert outlines.
-  9. **LED Meter** — Retro stereo segmented LED columns climbing green → amber → red with peak-hold markers.
-  10. **Orbit** — Ultra-compact single concentric 270° open-ring glyph (outer CPU, middle RAM, inner Network) + overview flyout.
-  11. **Aurora** — Flowing network ribbon with CPU/RAM micro-bars and dual up/down traces.
-  12. **Waveform** — Oscilloscope grid with cyan down / green up history traces.
-  13. **HUD** — Tactical 270° target rings for CPU/RAM/Net with center pip.
+- **All 14 Curated Theme Styles (+ Classic v1)** — Switch instantly from the right-click **Theme Style** menu or `config.toml`:
+  1. **Neon** — Dark glass pill with glowing cyan/violet network arcs *(new default)*.
+  2. **Spark** — Minimalist dual-sparkline capsule with traffic-light status dot.
+  3. **Wave** — Fluid sine-ribbon flow driven by download/upload rates.
+  4. **Tile** — Dual rounded Upload/Download pills with live fill levels.
+  5. **Pulse** — Rolling sparklines (CPU traffic-light, Memory green, Network fixed blue `#60A5FA`) + expanded trend card flyout.
+  6. **Rings** — Clockwise donut rings (concentric Down/Up for Network) + 2×2 system ring grid flyout.
+  7. **Gauge** — 180° instrument-cluster gauges with white needles + performance dashboard flyout.
+  8. **Terminal** — Monospace CRT-green/amber/red readout + `$ netspeedbar --details` block-bar flyout.
+  9. **Liquid Glass** — Wavy liquid-filled rounded tanks + frosted dual-wave network flyout.
+  10. **Heat Map** — 4×4 cold-blue-to-hot-red thermal grid + 8×2 thermal tiles & 48-second history strips flyout.
+  11. **Stacked Area** — Task-Manager-style User/System/Disk I/O stacked area charts with alert outlines.
+  12. **LED Meter** — Retro stereo segmented LED columns climbing green → amber → red with peak-hold markers.
+  13. **Orbit** — Ultra-compact single concentric 270° open-ring glyph (outer CPU, middle RAM, inner Network) + overview flyout.
   14. **Spectrum** — Five frequency-band utilization bars (CPU/RAM/Disk/Down/Up).
   15. **Classic (v1)** — Original minimalist two-line / one-line network speed readout for full v1 backwards compatibility.
-- **3 Display Modes** — `Resource Monitor` (CPU + RAM + Net/Disk strip), `Net Speed Only` (classic `↑`/`↓`), and `Compact Pill` (single compact badge).
+- **4 Display Modes** — `Resource Monitor` (CPU + RAM + Net/Disk strip), `Net Speed Only` (classic `↑`/`↓`), `Compact Pill` (single compact badge), and `Compact Card` (unified card with speeds + utilization ring).
 - **Native ARM64 & x86_64 Support** — Builds natively for both `aarch64-pc-windows-msvc` (Snapdragon X / Copilot+ PCs) and `x86_64-pc-windows-msvc` (Intel / AMD64), with dual-architecture GitHub Actions CI.
 
 ---
@@ -67,13 +74,15 @@ Settings are saved atomically to `%APPDATA%\NetSpeedBar\config.toml` (fully back
 # NetSpeedBar configuration
 units = "bytes"             # "bytes" or "bits"
 layout = "two_line"         # "two_line" or "single_line"
+position = "near_tray"      # "near_tray", "left", "center", "right",
+                            # "bottom", "top", or "floating"
 adapter = "auto"            # "auto", "luid:0x...", "name:Wi-Fi", or "index:<number>"
 offset_dip = 8              # 0..=200
 smoothing = 0.00            # 0.00..=0.90
-style = "pulse"             # "pulse", "rings", "gauge", "terminal", "liquid_glass",
-                            # "heat_map", "bento", "stacked_area", "led_meter", "orbit",
-                            # "aurora", "waveform", "hud", "spectrum", "classic"
-display_mode = "resource"   # "resource", "net_only", or "compact"
+style = "neon"              # "neon", "spark", "wave", "tile", "pulse", "rings",
+                            # "gauge", "terminal", "liquid_glass", "heat_map",
+                            # "stacked_area", "led_meter", "orbit", "spectrum", "classic"
+display_mode = "resource"   # "resource", "net_only", "compact", or "compact_card"
 refresh_ms = 1000            # 250..=10000 (1000 default, 2000/5000 for low power)
 animate = true               # animated strip history (data-change driven)
 accent = "#RRGGBB"           # optional accent override, e.g. "#22D3EE"
